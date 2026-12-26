@@ -1,0 +1,35 @@
+# dbus-ble-solarcharger
+
+Shows Victron SmartSolar chargers on a Venus OS GX device without a VE.Direct cable. It reads the
+encrypted Bluetooth Instant Readout data that the chargers send, and publishes each charger as a
+solar charger on D-Bus. It then shows in the device list, in the system overview and on VRM.
+
+Venus OS reads Instant Readout for only a few Victron products (Lynx Smart BMS, SolarSense), not
+solar chargers. That is why this service exists.
+
+## Limits
+
+- Read-only. DVCC and Shared Voltage Sense cannot control a charger connected this way.
+- Values: charge state, error, battery voltage and current, PV power, yield today and load current.
+  No PV voltage and no history.
+- The charger sends about one record every 2 seconds. After 60 seconds without data the charger
+  shows as disconnected.
+
+## Install
+
+1. In VictronConnect, open the charger, then Settings > ⋮ > Product info. Enable Instant readout via
+   Bluetooth, and show the encryption data. Note the MAC address and the key.
+2. Copy this folder to `/data/dbus-ble-solarcharger` on the GX device.
+3. Copy `config.example.json` to `config.json`, add each charger's address and key, and make it
+   readable by root only: `chmod 600 config.json`.
+4. Start the service, and start it at boot from `/data/rc.local`:
+
+   ```
+   ln -sfn /data/dbus-ble-solarcharger/service /service/dbus-ble-solarcharger
+   ```
+
+Logs are in `/var/log/dbus-ble-solarcharger/current`.
+
+## License
+
+GPL-2.0-or-later. See `LICENSE`.
