@@ -1,0 +1,28 @@
+name: Test
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          # The Python version in Venus OS v3.87.
+          python-version: "3.12"
+      - run: pip install -r tests/requirements.txt
+      - run: pyflakes *.py tests/*.py
+      - run: python -m unittest discover -s tests -v

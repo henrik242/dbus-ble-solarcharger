@@ -1,0 +1,3 @@
+# The versions in Venus OS v3.87.
+cryptography==42.0.5
+pyflakes==4.1.0

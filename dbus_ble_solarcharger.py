@@ -221,7 +221,8 @@ def main():
     logging.info("dbus-ble-solarcharger %s, %d charger(s)", VERSION, len(chargers))
     bus = dbus.SystemBus()
     loop = GLib.MainLoop()
-    hci = {"fd": None, "last_report": time.monotonic(), "own_scan": None, "last_save": time.monotonic()}
+    hci = {"fd": None, "last_report": time.monotonic(), "own_scan": None, "stopped": None, "alone": False,
+           "last_save": time.monotonic()}
 
     def on_packet(fd, condition):
         if condition & (GLib.IO_ERR | GLib.IO_HUP):
@@ -274,17 +275,22 @@ def main():
             except OSError as e:
                 logging.warning("cannot open hci0: %s", e)
         # BlueZ keeps one scan per client and drops it when bluetoothd restarts. Then the reports
-        # stop, and the next quiet period starts the scan again.
+        # stop, and the next quiet period starts the scan again. Log only when the mode changes:
+        # the log is on the SD card.
         if hci["own_scan"] is not None:
             if now - hci["own_scan"] >= OWN_SCAN_S:
-                logging.info("stopping own scan, to see if another service scans")
-                scan(False)
+                scan(False)  # to see if another service scans
                 hci["own_scan"] = None
-                hci["last_report"] = now
+                hci["stopped"] = hci["last_report"] = now
         elif now - hci["last_report"] >= QUIET_S:
-            logging.info("no advertising reports for %d s, scanning", QUIET_S)
+            if not hci["alone"]:
+                logging.info("no advertising reports for %d s, scanning without dbus-ble-sensors", QUIET_S)
+                hci["alone"] = True
             scan(True)
             hci["own_scan"] = now
+        elif hci["alone"] and hci["stopped"] is not None and now - hci["stopped"] >= QUIET_S:
+            logging.info("another service scans again, stopped own scan")
+            hci["alone"] = False
         names = bus.list_names()
         for c in chargers.values():
             if any(n.endswith(".victron_" + c.id) for n in names):

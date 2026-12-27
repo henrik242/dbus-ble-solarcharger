@@ -91,9 +91,13 @@ The Python on Venus OS has no `unittest`, so run the tests on a computer:
 
 ```
 python3 -m venv .venv
-.venv/bin/pip install cryptography
+.venv/bin/pip install -r tests/requirements.txt
+.venv/bin/pyflakes *.py tests/*.py
 .venv/bin/python -m unittest discover -s tests
 ```
+
+`tests/requirements.txt` pins the versions in Venus OS. GitHub Actions runs the same checks on each
+push.
 
 The test records and the product table come from
 [keshavdv/victron-ble](https://github.com/keshavdv/victron-ble).
