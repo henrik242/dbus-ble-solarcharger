@@ -33,7 +33,7 @@ from victron_ble import (EVT_LE_META, HCI_EVENT_PKT, PRODUCTS, Yield, ad_name, a
                          config_add, config_remove, decrypt, describe, normalize_address, parse_key,
                          parse_solar, solar_record, victron_data)
 
-VERSION = "1.3"
+VERSION = "1.4"
 STALE_S = 60
 # A BlueZ discovery scan halves the reports that dbus-ble-sensors gets, so scan only when no one does.
 QUIET_S = 30
