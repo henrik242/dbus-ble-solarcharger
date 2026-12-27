@@ -21,15 +21,14 @@ sys.path.insert(1, "/opt/victronenergy/dbus-systemcalc-py/ext/velib_python")
 
 import dbus  # noqa: E402
 import dbus.mainloop.glib  # noqa: E402
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # noqa: E402
 from gi.repository import GLib  # noqa: E402
 from settingsdevice import SettingsDevice  # noqa: E402
 from vedbus import VeDbusService  # noqa: E402
 
-VERSION = "1.1"
-VICTRON = 0x02E1
-PREFIX_INSTANT_READOUT = 0x10
-RECORD_SOLAR_CHARGER = 0x01
+from victron_ble import (EVT_LE_META, HCI_EVENT_PKT, PRODUCTS, Yield, adv_reports,  # noqa: E402
+                         decrypt, parse_solar, solar_record, victron_data)
+
+VERSION = "1.2"
 STALE_S = 60
 # A BlueZ discovery scan halves the reports that dbus-ble-sensors gets, so scan only when no one does.
 QUIET_S = 30
@@ -44,98 +43,6 @@ SOCK_RAW_NONBLOCK = 3 | os.O_NONBLOCK
 BTPROTO_HCI = 1
 SOL_HCI = 0
 HCI_FILTER = 2
-HCI_EVENT_PKT = 0x04
-EVT_LE_META = 0x3E
-LE_ADV_REPORT = 0x02
-LE_EXT_ADV_REPORT = 0x0D
-
-PRODUCTS = {
-    0xA053: "SmartSolar MPPT 75/15",
-    0xA054: "SmartSolar MPPT 75/10",
-    0xA055: "SmartSolar MPPT 100/15",
-    0xA056: "SmartSolar MPPT 100/30",
-    0xA057: "SmartSolar MPPT 100/50",
-    0xA058: "SmartSolar MPPT 150/35",
-    0xA05A: "SmartSolar MPPT 150/45",
-    0xA05B: "SmartSolar MPPT 150/60",
-    0xA05C: "SmartSolar MPPT 150/70",
-    0xA05D: "SmartSolar MPPT 150/85",
-    0xA05E: "SmartSolar MPPT 150/100",
-}
-
-
-def decrypt(key, data):
-    """Decrypts the payload of an Instant Readout record (manufacturer data without company id)."""
-    iv = bytes(data[5:7]) + bytes(14)
-    d = Cipher(algorithms.AES(key), modes.CTR(iv)).decryptor()
-    return d.update(bytes(data[8:])) + d.finalize()
-
-
-def parse_solar(payload):
-    """Parses a decrypted solar charger record. Values the charger does not have are None."""
-    bits = int.from_bytes(payload, "little")
-
-    def take(n, signed=False, na=None):
-        nonlocal bits
-        v = bits & ((1 << n) - 1)
-        bits >>= n
-        if v == na:
-            return None
-        if signed and v >= 1 << (n - 1):
-            v -= 1 << n
-        return v
-
-    state = take(8, na=0xFF)
-    error = take(8, na=0xFF)
-    voltage = take(16, signed=True, na=0x7FFF)
-    current = take(16, signed=True, na=0x7FFF)
-    yield_today = take(16, na=0xFFFF)
-    pv_power = take(16, na=0xFFFF)
-    load = take(9, na=0x1FF)
-    return {
-        "/State": state,
-        "/ErrorCode": error,
-        "/Dc/0/Voltage": None if voltage is None else round(voltage * 0.01, 2),
-        "/Dc/0/Current": None if current is None else round(current * 0.1, 1),
-        "/History/Daily/0/Yield": None if yield_today is None else round(yield_today * 0.01, 2),
-        "/Yield/Power": pv_power,
-        "/Load/I": None if load is None else round(load * 0.1, 1),
-    }
-
-
-def victron_data(ad):
-    """Returns the Victron manufacturer data (without company id) in advertising data, or None."""
-    i = 0
-    while i + 1 < len(ad):
-        n = ad[i]
-        if n == 0 or i + 1 + n > len(ad):
-            return None
-        if ad[i + 1] == 0xFF and n >= 3 and ad[i + 2] | ad[i + 3] << 8 == VICTRON:
-            return ad[i + 4:i + 1 + n]
-        i += 1 + n
-    return None
-
-
-def adv_reports(packet):
-    """Yields (address, advertising data) for each report in an HCI LE advertising report event."""
-    if len(packet) < 5 or packet[0] != HCI_EVENT_PKT or packet[1] != EVT_LE_META:
-        return
-    sub, count, i = packet[3], packet[4], 5
-    if sub == LE_ADV_REPORT:
-        head, addr_at = 9, 2  # event type, address type, address, data length
-    elif sub == LE_EXT_ADV_REPORT:
-        head, addr_at = 24, 3
-    else:
-        return
-    for _ in range(count):
-        if i + head > len(packet):
-            return
-        n = packet[i + head - 1]
-        if i + head + n > len(packet):
-            return
-        address = ":".join("%02X" % b for b in reversed(packet[i + addr_at:i + addr_at + 6]))
-        yield address, packet[i + head:i + head + n]
-        i += head + n + (1 if sub == LE_ADV_REPORT else 0)  # the legacy report ends with RSSI
 
 
 def open_hci(dev=0):
@@ -168,7 +75,7 @@ def load_state():
 
 
 def save_state(chargers):
-    state = {c.id: {"total": c.total, "today": c.last_today} for c in chargers.values()}
+    state = {c.id: c.yields.state() for c in chargers.values()}
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f)
@@ -177,13 +84,6 @@ def save_state(chargers):
     os.replace(tmp, STATE)
     for c in chargers.values():
         c.dirty = False
-
-
-def add_yield(total, last_today, today):
-    """Adds the increase of today's yield to the total. A drop means that a new day started."""
-    if last_today is None:
-        return total
-    return round(total + (today if today < last_today else today - last_today), 2)
 
 
 def system_bus():
@@ -200,38 +100,34 @@ class Charger:
         self.last_seen = 0.0
         self.last_nonce = None
         self.warned_key = False
-        self.total = state.get("total", 0.0)
-        self.last_today = state.get("today")
+        self.yields = Yield(state)
         self.dirty = False
 
     def handle(self, data):
-        if self.native or len(data) < 9 or data[0] != PREFIX_INSTANT_READOUT or data[4] != RECORD_SOLAR_CHARGER:
-            return
-        nonce = data[5] | data[6] << 8
-        if nonce == self.last_nonce:
-            return
+        """Handles Victron manufacturer data. Returns True when a new day started."""
+        record = None if self.native else solar_record(data)
+        if record is None or record[1] == self.last_nonce:
+            return False
         if data[7] != self.key[0]:
             if not self.warned_key:
                 logging.error("%s: key does not match the device (%02x != %02x)", self.address,
                               self.key[0], data[7])
                 self.warned_key = True
-            return
-        self.last_nonce = nonce
+            return False
+        self.last_nonce = record[1]
         values = parse_solar(decrypt(self.key, data))
-        today = values["/History/Daily/0/Yield"]
-        if today is not None:
-            total = add_yield(self.total, self.last_today, today)
-            if total != self.total or today != self.last_today:
-                self.dirty = True
-            self.total, self.last_today = total, today
-        values["/Yield/User"] = values["/Yield/System"] = self.total
-        if self.service is None:
-            self.register(data[2] | data[3] << 8)
         self.last_seen = time.monotonic()
+        rolled = self.yields.update(values, time.strftime("%Y-%m-%d"), self.last_seen)
+        self.dirty = True
+        if self.service is None:
+            self.register(record[0])
+            rolled = True
+        values.update(self.yields.paths(None if rolled else [0]))
         with self.service as s:
             s["/Connected"] = 1
             for path, value in values.items():
                 s[path] = value
+        return rolled
 
     def register(self, product_id):
         # The path dbus-ble-sensors uses for Victron devices, so the settings carry over if it ever reads these.
@@ -241,7 +137,7 @@ class Charger:
             "customname": [base + "/CustomName", "", 0, 0],
         }, None)
         instance = int(self.settings["instance"].split(":")[1])
-        name = PRODUCTS.get(product_id, "SmartSolar Charger")
+        name = PRODUCTS.get(product_id, "Solar Charger")
         s = VeDbusService("com.victronenergy.solarcharger.ble_%s" % self.id, bus=system_bus(), register=False)
         s.add_mandatory_paths(__file__, VERSION, "Bluetooth", instance, product_id, name, None, None, 1)
         s.add_path("/Mgmt/InsecureConnection", 1)
@@ -250,12 +146,14 @@ class Charger:
                    onchangecallback=self.on_custom_name)
         s.add_path("/Mode", 1)
         s.add_path("/NrOfTrackers", 1)
-        for path in ("/State", "/ErrorCode", "/Dc/0/Voltage", "/Dc/0/Current",
-                     "/History/Daily/0/Yield", "/Yield/Power", "/Yield/User", "/Yield/System", "/Load/I"):
+        for path in ("/State", "/ErrorCode", "/Dc/0/Voltage", "/Dc/0/Current", "/Yield/Power", "/Load/I"):
+            s.add_path(path, None)
+        for path in self.yields.paths():
             s.add_path(path, None)
         s.register()
         self.service = s
-        logging.info("%s: %s (0x%04X), device instance %d", self.address, name, product_id, instance)
+        logging.info("%s: %s (0x%04X), device instance %d, %d day(s) of history", self.address, name,
+                     product_id, instance, len(self.yields.days))
 
     def on_custom_name(self, path, value):
         self.settings["customname"] = value
@@ -326,7 +224,8 @@ def main():
             data = charger and victron_data(ad)
             if data:
                 try:
-                    charger.handle(bytes(data))
+                    if charger.handle(bytes(data)):
+                        save()
                 except Exception:
                     logging.exception("%s: bad record", charger.address)
         return True

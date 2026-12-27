@@ -1,8 +1,8 @@
 # dbus-ble-solarcharger
 
-Shows Victron SmartSolar chargers on a Venus OS GX device without a VE.Direct cable. It reads the
-encrypted Bluetooth Instant Readout data that the chargers send, and publishes each charger as a
-solar charger on D-Bus. It then shows in the device list, in the system overview and on VRM.
+Shows Victron solar chargers (SmartSolar, or BlueSolar with a VE.Direct Smart dongle) on a Venus OS
+GX device without a VE.Direct cable. It reads the encrypted Bluetooth Instant Readout data that the
+chargers send, and publishes each charger as a solar charger on D-Bus. It then shows in the device list, in the system overview and on VRM.
 
 Venus OS reads Instant Readout for only a few Victron products (Lynx Smart BMS, SolarSense), not
 solar chargers. That is why this service exists.
@@ -11,10 +11,12 @@ solar chargers. That is why this service exists.
 
 - Read-only. DVCC and Shared Voltage Sense cannot control a charger connected this way.
 - Values: charge state, error, battery voltage and current, PV power, yield today and load current.
-  No PV voltage and no history.
-- The total yield (`/Yield/User`, which VRM uses for solar energy) is counted by this service from
-  the yield of each day. It starts at zero, and yield while the service does not run is lost. The
-  total is kept in `state.json`.
+  No PV voltage.
+- The total yield (`/Yield/User`, which VRM uses for solar energy) and 31 days of history (yield,
+  max power, battery voltage and current, time in bulk, absorption and float, errors) are counted
+  by this service from the records. They start when the service starts, and data from times when
+  the service does not run is lost. They are kept in `state.json`.
+- A day starts when the yield today of the charger drops. A day without yield ends at midnight.
 - The charger sends about one record every 2 seconds. After 60 seconds without data the charger
   shows as disconnected.
 - The service reads the Bluetooth scan that dbus-ble-sensors runs, and does not scan itself. A second
@@ -37,6 +39,19 @@ solar chargers. That is why this service exists.
    ```
 
 Logs are in `/var/log/dbus-ble-solarcharger/current`.
+
+## Tests
+
+The Python on Venus OS has no `unittest`, so run the tests on a computer:
+
+```
+python3 -m venv .venv
+.venv/bin/pip install cryptography
+.venv/bin/python -m unittest discover -s tests
+```
+
+The test records come from [keshavdv/victron-ble](https://github.com/keshavdv/victron-ble), as does
+the product table.
 
 ## License
 

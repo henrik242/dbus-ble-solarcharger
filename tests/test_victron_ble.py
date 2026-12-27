@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from victron_ble import (DAYS, PRODUCTS, Yield, adv_reports, decrypt, parse_solar,  # noqa: E402
+                         solar_record, victron_data)
+
+# Test vectors from keshavdv/victron-ble (The Unlicense).
+KEY = bytes.fromhex("adeccb947395801a4dd45a2eaa44bf17")
+RECORD = bytes.fromhex("100242a0016207adceb37b605d7e0ee21b24df5c")
+ADDRESS = bytes.fromhex("D3E7EE785F82")
+AD = bytes([2, 1, 6, 3 + len(RECORD), 0xFF, 0xE1, 0x02]) + RECORD
+
+
+def legacy_report(address, ad):
+    return bytes([0, 1]) + bytes(reversed(address)) + bytes([len(ad)]) + ad + bytes([0xC4])
+
+
+def event(sub, count, body):
+    return bytes([0x04, 0x3E, 2 + len(body), sub, count]) + body
+
+
+def record(state=3, error=0, voltage=13.5, current=1.0, today=0.0, power=10):
+    return {"/State": state, "/ErrorCode": error, "/Dc/0/Voltage": voltage, "/Dc/0/Current": current,
+            "/History/Daily/0/Yield": today, "/Yield/Power": power, "/Load/I": 0.0}
+
+
+class TestRecords(unittest.TestCase):
+    def test_end_to_end(self):
+        product, nonce = solar_record(RECORD)
+        self.assertEqual(PRODUCTS[product], "BlueSolar Charger MPPT 75/15")
+        self.assertEqual(nonce, 0x0762)
+        self.assertEqual(RECORD[7], KEY[0])
+        self.assertEqual(parse_solar(decrypt(KEY, RECORD)), {
+            "/State": 4, "/ErrorCode": 0, "/Dc/0/Voltage": 13.88, "/Dc/0/Current": 1.4,
+            "/History/Daily/0/Yield": 0.03, "/Yield/Power": 19, "/Load/I": 0.0})
+
+    def test_bulk(self):
+        self.assertEqual(parse_solar(bytes.fromhex("0300f80402000200030000fe8c9a5572"))["/State"], 3)
+
+    def test_no_load_output(self):
+        v = parse_solar(bytes.fromhex("0300fb09650032000901ffff31bc45ad"))
+        self.assertEqual((v["/Dc/0/Current"], v["/Dc/0/Voltage"], v["/State"], v["/Yield/Power"]),
+                         (10.1, 25.55, 3, 265))
+        self.assertEqual(v["/History/Daily/0/Yield"], 0.5)  # 500 Wh
+        self.assertIsNone(v["/Load/I"])
+
+    def test_not_solar(self):
+        self.assertIsNone(solar_record(RECORD[:8]))
+        self.assertIsNone(solar_record(bytes([0x10, 0, 0x42, 0xA0, 0x02]) + RECORD[5:]))
+        self.assertIsNone(solar_record(bytes([0x11]) + RECORD[1:]))
+
+
+class TestReports(unittest.TestCase):
+    def test_victron_data(self):
+        self.assertEqual(victron_data(AD), RECORD)
+        self.assertIsNone(victron_data(bytes([2, 1, 6, 5, 0xFF, 0x4C, 0x00, 1, 2])))
+        self.assertIsNone(victron_data(bytes([2, 1, 6, 9, 0xFF, 0xE1])))
+        self.assertIsNone(victron_data(b""))
+
+    def test_legacy(self):
+        body = legacy_report(ADDRESS, AD) + legacy_report(bytes(6), b"")
+        self.assertEqual(list(adv_reports(event(0x02, 2, body))),
+                         [("D3:E7:EE:78:5F:82", AD), ("00:00:00:00:00:00", b"")])
+
+    def test_extended(self):
+        body = bytes([0x10, 0, 1]) + bytes(reversed(ADDRESS)) + bytes(14) + bytes([len(AD)]) + AD
+        self.assertEqual(list(adv_reports(event(0x0D, 1, body))), [("D3:E7:EE:78:5F:82", AD)])
+
+    def test_truncated_and_other(self):
+        packet = event(0x02, 1, legacy_report(ADDRESS, AD))
+        self.assertEqual(list(adv_reports(packet[:20])), [])
+        self.assertEqual(list(adv_reports(bytes([0x04, 0x3E, 3, 0x01, 0]))), [])
+        self.assertEqual(list(adv_reports(bytes([0x04, 0x0E, 4, 1, 0]))), [])
+
+
+class TestYield(unittest.TestCase):
+    def test_total(self):
+        y = Yield({})
+        y.update(record(today=0.5), "2026-06-01", 0)
+        self.assertEqual(y.total, 0.0)
+        y.update(record(today=0.75), "2026-06-01", 2)
+        self.assertEqual(y.total, 0.25)
+        self.assertTrue(y.update(record(today=0.05), "2026-06-02", 4))
+        self.assertEqual(y.total, 0.3)
+        self.assertEqual([d["Yield"] for d in y.days], [0.05, 0.75])
+
+    def test_midnight(self):
+        y = Yield({})
+        y.update(record(today=0.4), "2026-06-01", 0)
+        # The charger keeps the yield of the day until the sun comes up.
+        self.assertFalse(y.update(record(today=0.4), "2026-06-02", 2))
+        # A day without yield ends at midnight.
+        y = Yield({})
+        y.update(record(today=0.0), "2026-06-01", 0)
+        self.assertFalse(y.update(record(today=0.0), "2026-06-01", 2))
+        self.assertTrue(y.update(record(today=0.0), "2026-06-02", 4))
+        self.assertFalse(y.update(record(today=0.0), "2026-06-02", 6))
+        self.assertEqual(len(y.days), 2)
+
+    def test_day_stats(self):
+        y = Yield({})
+        # The time from one record to the next counts for the state of the first record.
+        y.update(record(state=3, voltage=12.8, current=2.0, power=30), "d", 0)
+        y.update(record(state=3, voltage=13.2, current=4.5, power=60, error=17), "d", 30)
+        y.update(record(state=4, voltage=14.4, current=1.0, power=None), "d", 60)
+        y.update(record(state=5, voltage=13.5, current=None, power=5, error=17), "d", 90)
+        y.update(record(state=5, voltage=13.5), "d", 120)
+        y.update(record(state=5, voltage=13.5, error=2), "d", 600)  # a gap: not counted
+        d = y.days[0]
+        self.assertEqual((d["MinBatteryVoltage"], d["MaxBatteryVoltage"]), (12.8, 14.4))
+        self.assertEqual((d["MaxBatteryCurrent"], d["MaxPower"]), (4.5, 60))
+        self.assertEqual((d["TimeInBulk"], d["TimeInAbsorption"], d["TimeInFloat"]), (1.0, 0.5, 0.5))
+        self.assertEqual(d["Errors"], [2, 17])
+
+    def test_days_kept(self):
+        y = Yield({})
+        for i in range(40):
+            y.update(record(today=0.5), "d%d" % i, 4 * i)
+            y.update(record(today=0.1), "d%d" % i, 4 * i + 2)
+        self.assertEqual(len(y.days), DAYS)
+
+    def test_paths(self):
+        y = Yield({})
+        y.update(record(today=0.2, voltage=12.0, error=3), "d", 0)
+        y.update(record(today=0.1, voltage=14.0), "e", 2)
+        p = y.paths()
+        self.assertEqual(p["/History/Daily/0/Yield"], 0.1)
+        self.assertEqual(p["/History/Daily/1/Yield"], 0.2)
+        self.assertEqual(p["/History/Daily/1/LastError1"], 3)
+        self.assertEqual(p["/History/Daily/0/LastError1"], 0)
+        self.assertIsNone(p["/History/Daily/2/Yield"])
+        self.assertEqual(p["/History/Daily/0/TimeInBulk"], 0)
+        self.assertEqual(p["/History/Overall/DaysAvailable"], 2)
+        self.assertEqual((p["/History/Overall/MinBatteryVoltage"], p["/History/Overall/MaxBatteryVoltage"]),
+                         (12.0, 14.0))
+        self.assertEqual(p["/History/Overall/LastError1"], 3)
+        self.assertEqual(p["/Yield/User"], 0.1)
+        self.assertEqual(len([k for k in p if k.startswith("/History/Daily/")]), DAYS * 12)
+        self.assertEqual(set(y.paths([0])) - set(p), set())
+
+    def test_state(self):
+        y = Yield({})
+        y.update(record(today=0.2), "d", 0)
+        y.update(record(today=0.3), "d", 2)
+        z = Yield(y.state())
+        z.update(record(today=0.4), "d", 100)
+        self.assertEqual(z.total, 0.2)
+        self.assertEqual(Yield({"total": 1.5, "today": 0.4}).days[0]["Yield"], 0.0)
+        # A state without a date does not start a new day.
+        self.assertFalse(Yield({"total": 0.0, "today": 0.0}).update(record(today=0.0), "d", 0))
+
+
+if __name__ == "__main__":
+    unittest.main()
