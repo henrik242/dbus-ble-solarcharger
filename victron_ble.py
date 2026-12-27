@@ -3,7 +3,7 @@
 
 Plain Python with no D-Bus, so the tests run on any computer.
 """
-import struct
+import re
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -127,8 +127,21 @@ def victron_data(ad):
     return None
 
 
+def ad_name(ad):
+    """Returns the device name in advertising data, or None."""
+    i = 0
+    while i + 1 < len(ad):
+        n = ad[i]
+        if n == 0 or i + 1 + n > len(ad):
+            return None
+        if ad[i + 1] in (0x08, 0x09):
+            return ad[i + 2:i + 1 + n].decode("utf-8", "replace")
+        i += 1 + n
+    return None
+
+
 def adv_reports(packet):
-    """Yields (address, advertising data) for each report in an HCI LE advertising report event."""
+    """Yields (address, advertising data, RSSI) for each report in an HCI LE advertising report event."""
     if len(packet) < 5 or packet[0] != HCI_EVENT_PKT or packet[1] != EVT_LE_META:
         return
     sub, count, i = packet[3], packet[4], 5
@@ -145,8 +158,12 @@ def adv_reports(packet):
         if i + head + n > len(packet):
             return
         address = ":".join("%02X" % b for b in reversed(packet[i + addr_at:i + addr_at + 6]))
-        yield address, packet[i + head:i + head + n]
-        i += head + n + (1 if sub == LE_ADV_REPORT else 0)  # the legacy report ends with RSSI
+        if sub == LE_ADV_REPORT:  # the legacy report ends with RSSI
+            rssi = packet[i + head + n] if i + head + n < len(packet) else None
+        else:
+            rssi = packet[i + 13]
+        yield address, packet[i + head:i + head + n], None if rssi is None else rssi - 256 * (rssi > 127)
+        i += head + n + (1 if sub == LE_ADV_REPORT else 0)
 
 
 def solar_record(data):
@@ -154,6 +171,52 @@ def solar_record(data):
     if len(data) < 9 or data[0] != PREFIX_INSTANT_READOUT or data[4] != RECORD_SOLAR_CHARGER:
         return None
     return data[2] | data[3] << 8, data[5] | data[6] << 8
+
+
+def normalize_address(text):
+    """Returns a Bluetooth address as AA:BB:CC:DD:EE:FF. Takes colons, dashes or no separators."""
+    h = re.sub(r"[:\-\s]", "", text)
+    if not re.fullmatch(r"[0-9a-fA-F]{12}", h):
+        raise ValueError("not a Bluetooth address: %s" % text)
+    return ":".join(h[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+def parse_key(text):
+    """Returns the 16 bytes of an encryption key given as 32 hex characters."""
+    h = re.sub(r"\s", "", text)
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", h):
+        raise ValueError("the key must be 32 hex characters")
+    return bytes.fromhex(h)
+
+
+def config_add(conf, address, key):
+    """Adds or replaces a charger in the config. Returns True if it replaced one."""
+    devices = conf.setdefault("devices", {})
+    old = [a for a in devices if normalize_address(a) == address]
+    for a in old:
+        del devices[a]
+    devices[address] = {"key": key.hex()}
+    return bool(old)
+
+
+def config_remove(conf, address):
+    """Removes a charger from the config. Returns False if it was not there."""
+    devices = conf.get("devices", {})
+    old = [a for a in devices if normalize_address(a) == address]
+    for a in old:
+        del devices[a]
+    return bool(old)
+
+
+def describe(data):
+    """Describes Victron manufacturer data for a scan: (product name, is solar charger, key byte).
+
+    Returns None when the device sends no Instant Readout record.
+    """
+    if len(data) < 8 or data[0] != PREFIX_INSTANT_READOUT:
+        return None
+    product = data[2] | data[3] << 8
+    return PRODUCTS.get(product, "product 0x%04X" % product), data[4] == RECORD_SOLAR_CHARGER, data[7]
 
 
 def decrypt(key, data):

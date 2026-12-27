@@ -5,7 +5,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from victron_ble import (DAYS, PRODUCTS, Yield, adv_reports, decrypt, parse_solar,  # noqa: E402
+from victron_ble import (DAYS, PRODUCTS, Yield, ad_name, adv_reports, config_add,  # noqa: E402
+                         config_remove, decrypt, describe, normalize_address, parse_key, parse_solar,
                          solar_record, victron_data)
 
 # Test vectors from keshavdv/victron-ble (The Unlicense).
@@ -64,17 +65,53 @@ class TestReports(unittest.TestCase):
     def test_legacy(self):
         body = legacy_report(ADDRESS, AD) + legacy_report(bytes(6), b"")
         self.assertEqual(list(adv_reports(event(0x02, 2, body))),
-                         [("D3:E7:EE:78:5F:82", AD), ("00:00:00:00:00:00", b"")])
+                         [("D3:E7:EE:78:5F:82", AD, -60), ("00:00:00:00:00:00", b"", -60)])
 
     def test_extended(self):
-        body = bytes([0x10, 0, 1]) + bytes(reversed(ADDRESS)) + bytes(14) + bytes([len(AD)]) + AD
-        self.assertEqual(list(adv_reports(event(0x0D, 1, body))), [("D3:E7:EE:78:5F:82", AD)])
+        body = (bytes([0x10, 0, 1]) + bytes(reversed(ADDRESS)) + bytes([1, 0, 0xFF, 0x7F, 0xB5])
+                + bytes(9) + bytes([len(AD)]) + AD)
+        self.assertEqual(list(adv_reports(event(0x0D, 1, body))), [("D3:E7:EE:78:5F:82", AD, -75)])
+
+    def test_name(self):
+        self.assertEqual(ad_name(bytes([2, 1, 6, 6, 0x09]) + b"Solar"), "Solar")
+        self.assertIsNone(ad_name(AD))
 
     def test_truncated_and_other(self):
         packet = event(0x02, 1, legacy_report(ADDRESS, AD))
         self.assertEqual(list(adv_reports(packet[:20])), [])
         self.assertEqual(list(adv_reports(bytes([0x04, 0x3E, 3, 0x01, 0]))), [])
         self.assertEqual(list(adv_reports(bytes([0x04, 0x0E, 4, 1, 0]))), [])
+
+
+class TestConfig(unittest.TestCase):
+    def test_address(self):
+        for text in ("d3:e7:ee:78:5f:82", "D3-E7-EE-78-5F-82", "d3e7ee785f82", " D3:E7:EE:78:5F:82 "):
+            self.assertEqual(normalize_address(text), "D3:E7:EE:78:5F:82")
+        for text in ("D3:E7:EE:78:5F", "D3:E7:EE:78:5F:8G", ""):
+            self.assertRaises(ValueError, normalize_address, text)
+
+    def test_key(self):
+        self.assertEqual(parse_key("ADECCB947395801A4DD45A2EAA44BF17"), KEY)
+        self.assertEqual(parse_key("adec cb94 7395 801a 4dd4 5a2e aa44 bf17"), KEY)
+        self.assertRaises(ValueError, parse_key, "adeccb94")
+        self.assertRaises(ValueError, parse_key, "x" * 32)
+
+    def test_add_remove(self):
+        conf = {}
+        self.assertFalse(config_add(conf, "D3:E7:EE:78:5F:82", KEY))
+        self.assertEqual(conf, {"devices": {"D3:E7:EE:78:5F:82": {"key": KEY.hex()}}})
+        conf = {"devices": {"d3:e7:ee:78:5f:82": {"key": "00" * 16}}}
+        self.assertTrue(config_add(conf, "D3:E7:EE:78:5F:82", KEY))
+        self.assertEqual(conf, {"devices": {"D3:E7:EE:78:5F:82": {"key": KEY.hex()}}})
+        self.assertTrue(config_remove(conf, "D3:E7:EE:78:5F:82"))
+        self.assertFalse(config_remove(conf, "D3:E7:EE:78:5F:82"))
+        self.assertEqual(conf, {"devices": {}})
+
+    def test_describe(self):
+        self.assertEqual(describe(RECORD), ("BlueSolar Charger MPPT 75/15", True, 0xAD))
+        self.assertEqual(describe(bytes([0x10, 0, 0x89, 0xA3, 0x02, 0, 0, 0x11])),
+                         ("product 0xA389", False, 0x11))
+        self.assertIsNone(describe(bytes([0x02, 0xE1, 0xFD, 0x42, 0, 0, 0, 0])))
 
 
 class TestYield(unittest.TestCase):

@@ -8,12 +8,16 @@ with the key from VictronConnect and publishes each charger as
 com.victronenergy.solarcharger.ble_<address>. The data is read-only: DVCC cannot control these
 chargers.
 """
+import argparse
 import ctypes
+import getpass
 import json
 import logging
 import os
+import select
 import signal
 import struct
+import subprocess
 import sys
 import time
 
@@ -25,15 +29,17 @@ from gi.repository import GLib  # noqa: E402
 from settingsdevice import SettingsDevice  # noqa: E402
 from vedbus import VeDbusService  # noqa: E402
 
-from victron_ble import (EVT_LE_META, HCI_EVENT_PKT, PRODUCTS, Yield, adv_reports,  # noqa: E402
-                         decrypt, parse_solar, solar_record, victron_data)
+from victron_ble import (EVT_LE_META, HCI_EVENT_PKT, PRODUCTS, Yield, ad_name, adv_reports,  # noqa: E402
+                         config_add, config_remove, decrypt, describe, normalize_address, parse_key,
+                         parse_solar, solar_record, victron_data)
 
-VERSION = "1.2"
+VERSION = "1.3"
 STALE_S = 60
 # A BlueZ discovery scan halves the reports that dbus-ble-sensors gets, so scan only when no one does.
 QUIET_S = 30
 OWN_SCAN_S = 300
 SAVE_S = 900
+SERVICE = "/service/dbus-ble-solarcharger"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, "config.json")
 STATE = os.path.join(HERE, "state.json")
@@ -74,14 +80,23 @@ def load_state():
         return {}
 
 
-def save_state(chargers):
-    state = {c.id: c.yields.state() for c in chargers.values()}
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f)
+def write_json(path, data, mode=0o644):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), mode)
+        json.dump(data, f, indent=2)
+        f.write("\n")
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, STATE)
+    os.replace(tmp, path)
+
+
+def save_state(chargers):
+    # Keep the state of chargers that are no longer configured, so it comes back if they are added again.
+    state = load_state()
+    state.update({c.id: c.yields.state() for c in chargers.values()})
+    write_json(STATE, state)
     for c in chargers.values():
         c.dirty = False
 
@@ -180,16 +195,21 @@ class Charger:
                     s[path] = None
 
 
+def read_config():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"devices": {}}
+
+
 def load_config():
-    with open(CONFIG) as f:
-        conf = json.load(f)
+    conf = read_config()
     state = load_state()
     chargers = {}
-    for address, dev in conf["devices"].items():
-        key = bytes.fromhex(dev["key"])
-        if len(key) != 16:
-            raise ValueError("%s: the key must be 32 hex characters" % address)
-        c = Charger(address, key, state.get(address.replace(":", "").lower(), {}))
+    for address, dev in conf.get("devices", {}).items():
+        address = normalize_address(address)
+        c = Charger(address, parse_key(dev["key"]), state.get(address.replace(":", "").lower(), {}))
         chargers[c.address] = c
     return chargers
 
@@ -218,7 +238,7 @@ def main():
             os.close(fd)
             hci["fd"] = None
             return False
-        for address, ad in adv_reports(packet):
+        for address, ad, _ in adv_reports(packet):
             hci["last_report"] = time.monotonic()
             charger = chargers.get(address)
             data = charger and victron_data(ad)
@@ -293,5 +313,197 @@ def main():
     loop.run()
 
 
+def listen(seconds, address=None):
+    """Collects Victron broadcasts for some seconds: {address: {"rssi", "name", "data"}}.
+
+    With an address, it stops at the first Instant Readout record from that device.
+    """
+    fd = open_hci()
+    seen = {}
+    end = time.monotonic() + seconds
+    try:
+        while time.monotonic() < end:
+            if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+                continue
+            try:
+                packet = os.read(fd, 512)
+            except BlockingIOError:
+                continue
+            for a, ad, rssi in adv_reports(packet):
+                d = seen.setdefault(a, {"rssi": rssi, "name": None, "data": None, "victron": False})
+                d["rssi"] = rssi if rssi is not None else d["rssi"]
+                d["name"] = ad_name(ad) or d["name"]
+                data = victron_data(ad)
+                if data is not None:
+                    d["victron"] = True
+                    if describe(data) is not None:
+                        d["data"] = bytes(data)
+                        if a == address:
+                            return seen
+    finally:
+        os.close(fd)
+    return seen
+
+
+def service_running():
+    return subprocess.run(["svstat", SERVICE], capture_output=True, text=True).stdout.find(": up ") >= 0
+
+
+def change_config(change):
+    """Runs change(conf) with the service stopped, saves the config and starts the service again."""
+    running = os.path.exists(SERVICE) and service_running()
+    if running:
+        subprocess.run(["svc", "-d", SERVICE], check=True)
+        for _ in range(50):
+            if not service_running():
+                break
+            time.sleep(0.1)
+    try:
+        conf = read_config()
+        result = change(conf)
+        write_json(CONFIG, conf, 0o600)
+        return result
+    finally:
+        if running:
+            subprocess.run(["svc", "-u", SERVICE], check=True)
+            print("restarted the service")
+        elif os.path.exists(SERVICE):
+            print("the service does not run; start it with: svc -u %s" % SERVICE)
+
+
+def cmd_scan(args):
+    conf = read_config()
+    keys = {normalize_address(a): parse_key(d["key"]) for a, d in conf.get("devices", {}).items()}
+    print("listening for %d s ..." % args.seconds)
+    seen = listen(args.seconds)
+    rows = []
+    for a, d in seen.items():
+        if not d["victron"]:
+            continue
+        info = describe(d["data"]) if d["data"] else None
+        if info is None:
+            product, status = "", "Instant Readout off"
+        else:
+            product, solar, key_byte = info
+            if a in keys:
+                status = "configured, key ok" if keys[a][0] == key_byte else "configured, WRONG KEY"
+            else:
+                status = "can be added" if solar else "not a solar charger"
+        rows.append((d["rssi"] if d["rssi"] is not None else -999, a, d["name"] or "", product, status))
+    if not seen:
+        print("no Bluetooth data at all: is Bluetooth on, and do Bluetooth sensors run?")
+        return 1
+    if not rows:
+        print("no Victron devices found")
+        return 0
+    print("%-17s  %4s  %-20s  %-34s  %s" % ("ADDRESS", "RSSI", "NAME", "PRODUCT", "STATUS"))
+    for rssi, a, name, product, status in sorted(rows, reverse=True):
+        print("%-17s  %4s  %-20s  %-34s  %s" % (a, "" if rssi == -999 else rssi, name[:20], product, status))
+    for a in sorted(set(keys) - set(seen)):
+        print("%-17s  %4s  %-20s  %-34s  %s" % (a, "", "", "", "configured, not heard"))
+    print("A device on VE.Direct can show here too. Add it only if it has no cable.")
+    return 0
+
+
+def cmd_list(args):
+    devices = read_config().get("devices", {})
+    if not devices:
+        print("no chargers configured; add one with: %s add <address>" % sys.argv[0])
+        return 0
+    bus = dbus.SystemBus()
+    for a in devices:
+        a = normalize_address(a)
+        name = "com.victronenergy.solarcharger.ble_" + a.replace(":", "").lower()
+        try:
+            v = bus.get_object(name, "/").GetValue(dbus_interface="com.victronenergy.BusItem")
+        except dbus.DBusException:
+            print("%s  not published (no data yet, or the service does not run)" % a)
+            continue
+
+        def get(p, unit=""):
+            x = v.get(p)
+            return "-" if x is None or (isinstance(x, dbus.Array) and not x) else "%s%s" % (x, unit)
+        state = "connected" if v.get("Connected") == 1 else "disconnected"
+        print("%s  %s, %s, instance %s, %s, %s, %s today, total %s, %s day(s) of history" % (
+            a, get("ProductName"), state, get("DeviceInstance"), get("Dc/0/Voltage", " V"),
+            get("Yield/Power", " W"), get("History/Daily/0/Yield", " kWh"), get("Yield/User", " kWh"),
+            get("History/Overall/DaysAvailable")))
+    return 0
+
+
+def cmd_add(args):
+    address = normalize_address(args.address)
+    key = parse_key(args.key or getpass.getpass("key from VictronConnect: "))
+    print("waiting up to %d s for a broadcast from %s ..." % (args.wait, address))
+    seen = listen(args.wait, address).get(address)
+    if seen is None or seen["data"] is None:
+        print("warning: no Instant Readout record heard. Check the address, and that Instant Readout is on.")
+    else:
+        product, solar, key_byte = describe(seen["data"])
+        if not solar:
+            print("%s is a %s, not a solar charger" % (address, product))
+            return 1
+        if key_byte != key[0]:
+            print("the key does not match %s (%s); copy it again from VictronConnect" % (address, product))
+            return 1
+        v = parse_solar(decrypt(key, seen["data"]))
+        print("%s: %s, %s V, %s W" % (address, product, v["/Dc/0/Voltage"], v["/Yield/Power"]))
+    replaced = change_config(lambda conf: config_add(conf, address, key))
+    print("%s %s" % ("replaced" if replaced else "added", address))
+    return 0
+
+
+def cmd_remove(args):
+    address = normalize_address(args.address)
+    cid = address.replace(":", "").lower()
+    if not config_remove(read_config(), address):
+        print("%s is not configured" % address)
+        return 1
+
+    def change(conf):
+        found = config_remove(conf, address)
+        if found and args.purge:
+            state = load_state()
+            if state.pop(cid, None) is not None:
+                write_json(STATE, state)
+            base = "Devices/victron_%s/" % cid
+            dbus.SystemBus().get_object("com.victronenergy.settings", "/Settings").RemoveSettings(
+                [base + "ClassAndVrmInstance", base + "CustomName"], dbus_interface="com.victronenergy.Settings")
+        return found
+    change_config(change)
+    print("removed %s%s" % (address, ", with its settings and history" if args.purge else
+                            "; its settings and history are kept (use --purge to delete them)"))
+    return 0
+
+
+def cli(argv):
+    p = argparse.ArgumentParser(prog=os.path.basename(sys.argv[0]),
+                                description="Without a command, runs the service.")
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("scan", help="show Victron devices near the GX")
+    s.add_argument("--seconds", type=int, default=10)
+    s.set_defaults(func=cmd_scan)
+    s = sub.add_parser("list", help="show the configured chargers")
+    s.set_defaults(func=cmd_list)
+    s = sub.add_parser("add", help="add a charger, or replace its key")
+    s.add_argument("address")
+    s.add_argument("key", nargs="?", help="the encryption key from VictronConnect, 32 hex characters. "
+                   "Without it, the key is asked for, and does not go into the shell history.")
+    s.add_argument("--wait", type=int, default=15, help="seconds to wait for a broadcast that checks the key")
+    s.set_defaults(func=cmd_add)
+    s = sub.add_parser("remove", help="remove a charger")
+    s.add_argument("address")
+    s.add_argument("--purge", action="store_true", help="also delete its settings and history")
+    s.set_defaults(func=cmd_remove)
+    args = p.parse_args(argv)
+    try:
+        return args.func(args)
+    except (ValueError, OSError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sys.exit(cli(sys.argv[1:]))
     main()
