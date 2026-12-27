@@ -12,8 +12,16 @@ solar chargers. That is why this service exists.
 - Read-only. DVCC and Shared Voltage Sense cannot control a charger connected this way.
 - Values: charge state, error, battery voltage and current, PV power, yield today and load current.
   No PV voltage and no history.
+- The total yield (`/Yield/User`, which VRM uses for solar energy) is counted by this service from
+  the yield of each day. It starts at zero, and yield while the service does not run is lost. The
+  total is kept in `state.json`.
 - The charger sends about one record every 2 seconds. After 60 seconds without data the charger
   shows as disconnected.
+- The service reads the Bluetooth scan that dbus-ble-sensors runs, and does not scan itself. A second
+  scan halves the data that dbus-ble-sensors gets from other Bluetooth sensors. If there is no data
+  for 30 seconds, the service scans for 5 minutes and then looks again.
+- The settings are in `/Settings/Devices/victron_<address>`, where Venus OS keeps them for other
+  Victron Bluetooth devices. If Venus OS publishes a charger itself, this service stops publishing it.
 
 ## Install
 
