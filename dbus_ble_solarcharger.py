@@ -38,7 +38,9 @@ STALE_S = 60
 # A BlueZ discovery scan halves the reports that dbus-ble-sensors gets, so scan only when no one does.
 QUIET_S = 30
 OWN_SCAN_S = 300
-SAVE_S = 900
+# Saves to the SD card. The yield total comes back from the yield today of the charger after a
+# power cut; only the day statistics since the last save are lost.
+SAVE_S = 3600
 SERVICE = "/service/dbus-ble-solarcharger"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, "config.json")
