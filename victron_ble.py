@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Victron Instant Readout: HCI reports, decryption, solar charger records and daily history.
+"""Victron Instant Readout: HCI reports, decryption, solar charger and battery monitor records,
+and the daily history of a solar charger.
 
 Plain Python with no D-Bus, so the tests run on any computer.
 """
@@ -10,6 +11,9 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 VICTRON = 0x02E1
 PREFIX_INSTANT_READOUT = 0x10
 RECORD_SOLAR_CHARGER = 0x01
+RECORD_BATTERY_MONITOR = 0x02
+# The D-Bus service class for each record type.
+KINDS = {RECORD_SOLAR_CHARGER: "solarcharger", RECORD_BATTERY_MONITOR: "battery"}
 HCI_EVENT_PKT = 0x04
 EVT_LE_META = 0x3E
 LE_ADV_REPORT = 0x02
@@ -21,7 +25,8 @@ STATE_TIMES = {3: "TimeInBulk", 4: "TimeInAbsorption", 5: "TimeInFloat"}
 # A longer gap between two records is not counted as time in a state.
 MAX_GAP_S = 30
 
-# Solar chargers from keshavdv/victron-ble (The Unlicense). The names are those Venus OS uses.
+# Solar chargers and battery monitors from keshavdv/victron-ble (The Unlicense). The names are those
+# Venus OS uses.
 PRODUCTS = {
     0x0108: "BlueSolar Charger MPPT 150/70",
     0x0300: "BlueSolar Charger MPPT 70/15",
@@ -111,7 +116,28 @@ PRODUCTS = {
     0xA115: "SmartSolar MPPT VE.Can 250/100 rev2",
     0xA116: "SmartSolar MPPT VE.Can 250/85 rev2",
     0xA117: "BlueSolar MPPT VE.Can 150/100 rev2",
+    0xA380: "BMV-710 Smart",
+    0xA381: "BMV-712 Smart",
+    0xA382: "BMV-710H Smart",
+    0xA383: "BMV-712 Smart",
+    0xA389: "SmartShunt 500A/50mV",
+    0xA38A: "SmartShunt 1000A/50mV",
+    0xA38B: "SmartShunt 2000A/50mV",
+    0xA38C: "SmartShunt IP67 500A/50mV",
+    0xA38D: "SmartShunt IP67 1000A/50mV",
+    0xA38E: "SmartShunt IP67 2000A/50mV",
+    0xC030: "SmartShunt IP65 500A/50mV",
+    0xC031: "SmartShunt IP65 1000A/50mV",
+    0xC032: "SmartShunt IP65 2000A/50mV",
+    0xC034: "BMV-800 Smart",
+    0xC035: "SmartShunt IP65 500A/50mV",
+    0xC036: "SmartShunt IP65 1000A/50mV",
+    0xC037: "SmartShunt IP65 2000A/50mV",
+    0xC038: "SmartShunt 300A/50mV",
 }
+# Alarm reason bits of a battery monitor record, and their D-Bus paths.
+BATTERY_ALARMS = {1: "LowVoltage", 2: "HighVoltage", 4: "LowSoc", 8: "LowStarterVoltage",
+                  16: "HighStarterVoltage", 32: "LowTemperature", 64: "HighTemperature", 128: "MidVoltage"}
 
 
 def victron_data(ad):
@@ -166,11 +192,14 @@ def adv_reports(packet):
         i += head + n + (1 if sub == LE_ADV_REPORT else 0)
 
 
-def solar_record(data):
-    """Returns (product id, nonce) if data is a solar charger record, else None."""
-    if len(data) < 9 or data[0] != PREFIX_INSTANT_READOUT or data[4] != RECORD_SOLAR_CHARGER:
+def record(data):
+    """Returns (product id, kind, nonce) for a record this service reads, else None.
+
+    The kind is the D-Bus service class: solarcharger or battery.
+    """
+    if len(data) < 9 or data[0] != PREFIX_INSTANT_READOUT or data[4] not in KINDS:
         return None
-    return data[2] | data[3] << 8, data[5] | data[6] << 8
+    return data[2] | data[3] << 8, KINDS[data[4]], data[5] | data[6] << 8
 
 
 def normalize_address(text):
@@ -209,14 +238,14 @@ def config_remove(conf, address):
 
 
 def describe(data):
-    """Describes Victron manufacturer data for a scan: (product name, is solar charger, key byte).
+    """Describes Victron manufacturer data for a scan: (product name, kind or None, key byte).
 
     Returns None when the device sends no Instant Readout record.
     """
     if len(data) < 8 or data[0] != PREFIX_INSTANT_READOUT:
         return None
     product = data[2] | data[3] << 8
-    return PRODUCTS.get(product, "product 0x%04X" % product), data[4] == RECORD_SOLAR_CHARGER, data[7]
+    return PRODUCTS.get(product, "product 0x%04X" % product), KINDS.get(data[4]), data[7]
 
 
 def decrypt(key, data):
@@ -226,8 +255,8 @@ def decrypt(key, data):
     return d.update(bytes(data[8:])) + d.finalize()
 
 
-def parse_solar(payload):
-    """Parses a decrypted solar charger record. Values the charger does not have are None."""
+def _reader(payload):
+    """Returns take(n, signed, na), which reads the next n bits (least significant first)."""
     bits = int.from_bytes(payload, "little")
 
     def take(n, signed=False, na=None):
@@ -239,6 +268,48 @@ def parse_solar(payload):
         if signed and v >= 1 << (n - 1):
             v -= 1 << n
         return v
+    return take
+
+
+def parse_record(kind, payload):
+    return parse_solar(payload) if kind == "solarcharger" else parse_battery(payload)
+
+
+def parse_battery(payload):
+    """Parses a decrypted battery monitor record into the paths of a Venus OS battery service."""
+    take = _reader(payload)
+    ttg = take(16, na=0xFFFF)
+    voltage = take(16, signed=True, na=0x7FFF)
+    alarm = take(16)
+    aux = take(16)
+    aux_mode = take(2)
+    current = take(22, signed=True, na=0x1FFFFF)
+    consumed = take(20, na=0xFFFFF)
+    soc = take(10, na=0x3FF)
+    v = None if voltage is None else round(voltage * 0.01, 2)
+    i = None if current is None else round(current * 0.001, 3)
+    if aux_mode == 0 and aux >= 0x8000:
+        aux -= 0x10000  # the starter voltage is signed
+    out = {
+        "/Dc/0/Voltage": v,
+        "/Dc/0/Current": i,
+        "/Dc/0/Power": None if v is None or i is None else round(v * i, 1),
+        "/Soc": None if soc is None else round(soc * 0.1, 1),
+        # Negative, as from a BMV on VE.Direct.
+        "/ConsumedAmphours": None if consumed is None else round(-consumed * 0.1, 1) or 0.0,
+        "/TimeToGo": None if ttg is None else ttg * 60,
+        "/Dc/1/Voltage": round(aux * 0.01, 2) if aux_mode == 0 else None,
+        "/Dc/0/MidVoltage": round(aux * 0.01, 2) if aux_mode == 1 else None,
+        "/Dc/0/Temperature": round(aux * 0.01 - 273.15, 1) if aux_mode == 2 else None,
+    }
+    for bit, name in BATTERY_ALARMS.items():
+        out["/Alarms/" + name] = 2 if alarm & bit else 0
+    return out
+
+
+def parse_solar(payload):
+    """Parses a decrypted solar charger record. Values the charger does not have are None."""
+    take = _reader(payload)
 
     state = take(8, na=0xFF)
     error = take(8, na=0xFF)
@@ -256,6 +327,33 @@ def parse_solar(payload):
         "/Yield/Power": pv_power,
         "/Load/I": None if load is None else round(load * 0.1, 1),
     }
+
+
+CHARGE_STATES = {0: "off", 2: "fault", 3: "bulk", 4: "absorption", 5: "float", 6: "storage",
+                 7: "equalize", 245: "starting up", 252: "external control"}
+
+
+def summary(kind, values):
+    """Returns the decoded values of a record as one line of text."""
+    def f(path, fmt):
+        v = values.get(path)
+        return "-" if v is None else fmt % v
+    if kind == "solarcharger":
+        state = values["/State"]
+        return "%s, %s, %s, %s, %s today, error %s, load %s" % (
+            CHARGE_STATES.get(state, "-" if state is None else "state %d" % state),
+            f("/Dc/0/Voltage", "%.2f V"), f("/Dc/0/Current", "%.1f A"), f("/Yield/Power", "%d W"),
+            f("/History/Daily/0/Yield", "%.2f kWh"), f("/ErrorCode", "%d"), f("/Load/I", "%.1f A"))
+    aux = ""
+    for path, fmt in (("/Dc/1/Voltage", ", starter %.2f V"), ("/Dc/0/MidVoltage", ", mid %.2f V"),
+                      ("/Dc/0/Temperature", ", %.1f C")):
+        if values[path] is not None:
+            aux += fmt % values[path]
+    alarms = [name for name in BATTERY_ALARMS.values() if values["/Alarms/" + name]]
+    return "%s, %s, %s, SOC %s, %s, time to go %s%s, alarms %s" % (
+        f("/Dc/0/Voltage", "%.2f V"), f("/Dc/0/Current", "%.3f A"), f("/Dc/0/Power", "%.1f W"),
+        f("/Soc", "%.1f %%"), f("/ConsumedAmphours", "%.1f Ah"), f("/TimeToGo", "%d s"), aux,
+        ", ".join(alarms) or "none")
 
 
 def new_day():

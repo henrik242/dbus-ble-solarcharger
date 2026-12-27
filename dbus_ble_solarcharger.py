@@ -29,11 +29,11 @@ from gi.repository import GLib  # noqa: E402
 from settingsdevice import SettingsDevice  # noqa: E402
 from vedbus import VeDbusService  # noqa: E402
 
-from victron_ble import (EVT_LE_META, HCI_EVENT_PKT, PRODUCTS, Yield, ad_name, adv_reports,  # noqa: E402
-                         config_add, config_remove, decrypt, describe, normalize_address, parse_key,
-                         parse_solar, solar_record, victron_data)
+from victron_ble import (BATTERY_ALARMS, EVT_LE_META, HCI_EVENT_PKT, PRODUCTS, Yield, ad_name,  # noqa: E402
+                         adv_reports, config_add, config_remove, decrypt, describe, normalize_address,
+                         parse_key, parse_record, record, summary, victron_data)
 
-VERSION = "1.4"
+VERSION = "1.5"
 STALE_S = 60
 # A BlueZ discovery scan halves the reports that dbus-ble-sensors gets, so scan only when no one does.
 QUIET_S = 30
@@ -107,23 +107,34 @@ def system_bus():
     return dbus.bus.BusConnection(dbus.bus.BUS_SYSTEM)
 
 
-class Charger:
+# Values that are cleared when a device is not heard.
+LIVE = {"solarcharger": ("/State", "/Dc/0/Voltage", "/Dc/0/Current", "/Yield/Power", "/Load/I"),
+        "battery": ("/Dc/0/Voltage", "/Dc/0/Current", "/Dc/0/Power", "/Soc", "/ConsumedAmphours",
+                    "/TimeToGo", "/Dc/1/Voltage", "/Dc/0/MidVoltage", "/Dc/0/Temperature")}
+DEFAULT_NAMES = {"solarcharger": "Solar Charger", "battery": "Battery Monitor"}
+
+
+class Device:
+    """A solar charger or a battery monitor. The kind comes from the first record."""
+
     def __init__(self, address, key, state):
         self.address = address.upper()
         self.key = key
         self.id = self.address.replace(":", "").lower()
+        self.kind = None
         self.service = None
         self.native = False
         self.last_seen = 0.0
         self.last_nonce = None
         self.warned_key = False
+        self.failing = False
         self.yields = Yield(state)
         self.dirty = False
 
     def handle(self, data):
         """Handles Victron manufacturer data. Returns True when a new day started."""
-        record = None if self.native else solar_record(data)
-        if record is None or record[1] == self.last_nonce:
+        rec = None if self.native else record(data)
+        if rec is None or rec[2] == self.last_nonce or self.kind not in (None, rec[1]):
             return False
         if data[7] != self.key[0]:
             if not self.warned_key:
@@ -131,53 +142,60 @@ class Charger:
                               self.key[0], data[7])
                 self.warned_key = True
             return False
-        self.last_nonce = record[1]
-        values = parse_solar(decrypt(self.key, data))
+        self.last_nonce = rec[2]
+        values = parse_record(rec[1], decrypt(self.key, data))
         self.last_seen = time.monotonic()
-        rolled = self.yields.update(values, time.strftime("%Y-%m-%d"), self.last_seen)
-        self.dirty = True
+        rolled = False
+        if rec[1] == "solarcharger":
+            rolled = self.yields.update(values, time.strftime("%Y-%m-%d"), self.last_seen)
+            self.dirty = True
         if self.service is None:
-            self.register(record[0])
+            self.register(rec[0], rec[1])
             rolled = True
-        values.update(self.yields.paths(None if rolled else [0]))
+        if rec[1] == "solarcharger":
+            values.update(self.yields.paths(None if rolled else [0]))
         with self.service as s:
             s["/Connected"] = 1
             for path, value in values.items():
                 s[path] = value
         return rolled
 
-    def register(self, product_id):
+    def register(self, product_id, kind):
+        self.kind = kind
         # The path dbus-ble-sensors uses for Victron devices, so the settings carry over if it ever reads these.
         base = "/Settings/Devices/victron_%s" % self.id
         self.settings = SettingsDevice(system_bus(), {
-            "instance": [base + "/ClassAndVrmInstance", "solarcharger:290", 0, 0],
+            "instance": [base + "/ClassAndVrmInstance", "%s:290" % kind, 0, 0],
             "customname": [base + "/CustomName", "", 0, 0],
         }, None)
         instance = int(self.settings["instance"].split(":")[1])
-        name = PRODUCTS.get(product_id, "Solar Charger")
-        s = VeDbusService("com.victronenergy.solarcharger.ble_%s" % self.id, bus=system_bus(), register=False)
+        name = PRODUCTS.get(product_id, DEFAULT_NAMES[kind])
+        s = VeDbusService("com.victronenergy.%s.ble_%s" % (kind, self.id), bus=system_bus(), register=False)
         s.add_mandatory_paths(__file__, VERSION, "Bluetooth", instance, product_id, name, None, None, 1)
+        # Tells systemcalc not to use the voltage of this device for Shared Voltage Sense.
         s.add_path("/Mgmt/InsecureConnection", 1)
         s.add_path("/Serial", self.address)
         s.add_path("/CustomName", self.settings["customname"], writeable=True,
                    onchangecallback=self.on_custom_name)
-        s.add_path("/Mode", 1)
-        s.add_path("/NrOfTrackers", 1)
-        for path in ("/State", "/ErrorCode", "/Dc/0/Voltage", "/Dc/0/Current", "/Yield/Power", "/Load/I"):
-            s.add_path(path, None)
-        for path in self.yields.paths():
+        if kind == "solarcharger":
+            s.add_path("/Mode", 1)
+            s.add_path("/NrOfTrackers", 1)
+            paths = ("/ErrorCode",) + LIVE[kind] + tuple(self.yields.paths())
+        else:
+            paths = LIVE[kind] + tuple("/Alarms/" + a for a in BATTERY_ALARMS.values())
+        for path in paths:
             s.add_path(path, None)
         s.register()
         self.service = s
-        logging.info("%s: %s (0x%04X), device instance %d, %d day(s) of history", self.address, name,
-                     product_id, instance, len(self.yields.days))
+        history = ", %d day(s) of history" % len(self.yields.days) if kind == "solarcharger" else ""
+        logging.info("%s: %s (0x%04X), %s instance %d%s", self.address, name, product_id, kind, instance, history)
 
     def on_custom_name(self, path, value):
         self.settings["customname"] = value
         return True
 
     def step_aside(self):
-        """Venus OS publishes this charger itself, so stop publishing it here."""
+        """Venus OS publishes this device itself, so stop publishing it here."""
         if self.native:
             return
         logging.info("%s: published by Venus OS, stepping aside", self.address)
@@ -193,7 +211,7 @@ class Charger:
             logging.warning("%s: no data for %d s", self.address, STALE_S)
             with self.service as s:
                 s["/Connected"] = 0
-                for path in ("/State", "/Dc/0/Voltage", "/Dc/0/Current", "/Yield/Power", "/Load/I"):
+                for path in LIVE[self.kind]:
                     s[path] = None
 
 
@@ -211,7 +229,7 @@ def load_config():
     chargers = {}
     for address, dev in conf.get("devices", {}).items():
         address = normalize_address(address)
-        c = Charger(address, parse_key(dev["key"]), state.get(address.replace(":", "").lower(), {}))
+        c = Device(address, parse_key(dev["key"]), state.get(address.replace(":", "").lower(), {}))
         chargers[c.address] = c
     return chargers
 
@@ -220,7 +238,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     chargers = load_config()
-    logging.info("dbus-ble-solarcharger %s, %d charger(s)", VERSION, len(chargers))
+    logging.info("dbus-ble-solarcharger %s, %d device(s)", VERSION, len(chargers))
     bus = dbus.SystemBus()
     loop = GLib.MainLoop()
     hci = {"fd": None, "last_report": time.monotonic(), "own_scan": None, "stopped": None, "alone": False,
@@ -249,8 +267,12 @@ def main():
                 try:
                     if charger.handle(bytes(data)):
                         save()
+                    charger.failing = False
                 except Exception:
-                    logging.exception("%s: bad record", charger.address)
+                    # Once until a record works again: the log is on the SD card.
+                    if not charger.failing:
+                        logging.exception("%s: bad record", charger.address)
+                        charger.failing = True
         return True
 
     def adapter():
@@ -392,11 +414,11 @@ def cmd_scan(args):
         if info is None:
             product, status = "", "Instant Readout off"
         else:
-            product, solar, key_byte = info
+            product, kind, key_byte = info
             if a in keys:
                 status = "configured, key ok" if keys[a][0] == key_byte else "configured, WRONG KEY"
             else:
-                status = "can be added" if solar else "not a solar charger"
+                status = "can be added" if kind else "not supported"
         rows.append((d["rssi"] if d["rssi"] is not None else -999, a, d["name"] or "", product, status))
     if not seen:
         print("no Bluetooth data at all: is Bluetooth on, and do Bluetooth sensors run?")
@@ -413,29 +435,89 @@ def cmd_scan(args):
     return 0
 
 
+def published(bus, address):
+    """Returns (kind, values) of the D-Bus service for a device, or None."""
+    cid = address.replace(":", "").lower()
+    for kind in ("solarcharger", "battery"):
+        try:
+            obj = bus.get_object("com.victronenergy.%s.ble_%s" % (kind, cid), "/")
+            return kind, obj.GetValue(dbus_interface="com.victronenergy.BusItem")
+        except dbus.DBusException:
+            pass
+    return None
+
+
 def cmd_list(args):
     devices = read_config().get("devices", {})
     if not devices:
-        print("no chargers configured; add one with: %s add <address>" % sys.argv[0])
+        print("no devices configured; add one with: %s add <address>" % sys.argv[0])
         return 0
     bus = dbus.SystemBus()
     for a in devices:
         a = normalize_address(a)
-        name = "com.victronenergy.solarcharger.ble_" + a.replace(":", "").lower()
-        try:
-            v = bus.get_object(name, "/").GetValue(dbus_interface="com.victronenergy.BusItem")
-        except dbus.DBusException:
+        found = published(bus, a)
+        if found is None:
             print("%s  not published (no data yet, or the service does not run)" % a)
             continue
+        kind, v = found
 
         def get(p, unit=""):
             x = v.get(p)
             return "-" if x is None or (isinstance(x, dbus.Array) and not x) else "%s%s" % (x, unit)
-        state = "connected" if v.get("Connected") == 1 else "disconnected"
-        print("%s  %s, %s, instance %s, %s, %s, %s today, total %s, %s day(s) of history" % (
-            a, get("ProductName"), state, get("DeviceInstance"), get("Dc/0/Voltage", " V"),
-            get("Yield/Power", " W"), get("History/Daily/0/Yield", " kWh"), get("Yield/User", " kWh"),
-            get("History/Overall/DaysAvailable")))
+        head = "%s  %s, %s, instance %s, %s" % (
+            a, get("ProductName"), "connected" if v.get("Connected") == 1 else "disconnected",
+            get("DeviceInstance"), get("Dc/0/Voltage", " V"))
+        if kind == "solarcharger":
+            print("%s, %s, %s today, total %s, %s day(s) of history" % (
+                head, get("Yield/Power", " W"), get("History/Daily/0/Yield", " kWh"),
+                get("Yield/User", " kWh"), get("History/Overall/DaysAvailable")))
+        else:
+            print("%s, %s, SOC %s" % (head, get("Dc/0/Current", " A"), get("Soc", " %")))
+    return 0
+
+
+def ask_key(args, address):
+    if args.key:
+        return parse_key(args.key)
+    for a, d in read_config().get("devices", {}).items():
+        if normalize_address(a) == address:
+            return parse_key(d["key"])
+    return parse_key(getpass.getpass("key from VictronConnect: "))
+
+
+def cmd_watch(args):
+    """Prints the decoded records of one device. Nothing is published or saved."""
+    address = normalize_address(args.address)
+    key = ask_key(args, address)
+    print("watching %s for %d s; nothing is published" % (address, args.seconds))
+    fd = open_hci()
+    last_nonce, heard = None, False
+    end = time.monotonic() + args.seconds
+    try:
+        while time.monotonic() < end:
+            if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+                continue
+            try:
+                packet = os.read(fd, 512)
+            except BlockingIOError:
+                continue
+            for a, ad, rssi in adv_reports(packet):
+                data = victron_data(ad) if a == address else None
+                rec = data and record(data)
+                if not rec or rec[2] == last_nonce:
+                    continue
+                last_nonce, heard = rec[2], True
+                if data[7] != key[0]:
+                    print("the key does not match %s; copy it again from VictronConnect" % address)
+                    return 1
+                print("%s  %s  %s" % (time.strftime("%H:%M:%S"), PRODUCTS.get(rec[0], rec[1]),
+                                      summary(rec[1], parse_record(rec[1], decrypt(key, data)))))
+                sys.stdout.flush()
+    finally:
+        os.close(fd)
+    if not heard:
+        print("no Instant Readout record heard from %s" % address)
+        return 1
     return 0
 
 
@@ -447,15 +529,14 @@ def cmd_add(args):
     if seen is None or seen["data"] is None:
         print("warning: no Instant Readout record heard. Check the address, and that Instant Readout is on.")
     else:
-        product, solar, key_byte = describe(seen["data"])
-        if not solar:
-            print("%s is a %s, not a solar charger" % (address, product))
+        product, kind, key_byte = describe(seen["data"])
+        if not kind:
+            print("%s is a %s, which this service does not read" % (address, product))
             return 1
         if key_byte != key[0]:
             print("the key does not match %s (%s); copy it again from VictronConnect" % (address, product))
             return 1
-        v = parse_solar(decrypt(key, seen["data"]))
-        print("%s: %s, %s V, %s W" % (address, product, v["/Dc/0/Voltage"], v["/Yield/Power"]))
+        print("%s: %s, %s" % (address, product, summary(kind, parse_record(kind, decrypt(key, seen["data"])))))
     replaced = change_config(lambda conf: config_add(conf, address, key))
     print("%s %s" % ("replaced" if replaced else "added", address))
     return 0
@@ -491,15 +572,20 @@ def cli(argv):
     s = sub.add_parser("scan", help="show Victron devices near the GX")
     s.add_argument("--seconds", type=int, default=10)
     s.set_defaults(func=cmd_scan)
-    s = sub.add_parser("list", help="show the configured chargers")
+    s = sub.add_parser("list", help="show the configured devices")
     s.set_defaults(func=cmd_list)
-    s = sub.add_parser("add", help="add a charger, or replace its key")
+    s = sub.add_parser("watch", help="show the live values of a device, without publishing them")
+    s.add_argument("address")
+    s.add_argument("key", nargs="?", help="as for add; by default the key in the config, or asked for")
+    s.add_argument("--seconds", type=int, default=30)
+    s.set_defaults(func=cmd_watch)
+    s = sub.add_parser("add", help="add a device, or replace its key")
     s.add_argument("address")
     s.add_argument("key", nargs="?", help="the encryption key from VictronConnect, 32 hex characters. "
                    "Without it, the key is asked for, and does not go into the shell history.")
     s.add_argument("--wait", type=int, default=15, help="seconds to wait for a broadcast that checks the key")
     s.set_defaults(func=cmd_add)
-    s = sub.add_parser("remove", help="remove a charger")
+    s = sub.add_parser("remove", help="remove a device")
     s.add_argument("address")
     s.add_argument("--purge", action="store_true", help="also delete its settings and history")
     s.set_defaults(func=cmd_remove)

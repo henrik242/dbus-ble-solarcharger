@@ -6,12 +6,14 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from victron_ble import (DAYS, PRODUCTS, Yield, ad_name, adv_reports, config_add,  # noqa: E402
-                         config_remove, decrypt, describe, normalize_address, parse_key, parse_solar,
-                         solar_record, victron_data)
+                         config_remove, decrypt, describe, normalize_address, parse_battery, parse_key,
+                         parse_solar, record, summary, victron_data)
 
 # Test vectors from keshavdv/victron-ble (The Unlicense).
 KEY = bytes.fromhex("adeccb947395801a4dd45a2eaa44bf17")
 RECORD = bytes.fromhex("100242a0016207adceb37b605d7e0ee21b24df5c")
+BATTERY_KEY = bytes.fromhex("aff4d0995b7d1e176c0c33ecb9e70dcd")
+BATTERY_RECORD = bytes.fromhex("100289a302b040af925d09a4d89aa0128bdef48c6298a9")
 ADDRESS = bytes.fromhex("D3E7EE785F82")
 AD = bytes([2, 1, 6, 3 + len(RECORD), 0xFF, 0xE1, 0x02]) + RECORD
 
@@ -24,15 +26,16 @@ def event(sub, count, body):
     return bytes([0x04, 0x3E, 2 + len(body), sub, count]) + body
 
 
-def record(state=3, error=0, voltage=13.5, current=1.0, today=0.0, power=10):
+def values(state=3, error=0, voltage=13.5, current=1.0, today=0.0, power=10):
     return {"/State": state, "/ErrorCode": error, "/Dc/0/Voltage": voltage, "/Dc/0/Current": current,
             "/History/Daily/0/Yield": today, "/Yield/Power": power, "/Load/I": 0.0}
 
 
 class TestRecords(unittest.TestCase):
     def test_end_to_end(self):
-        product, nonce = solar_record(RECORD)
+        product, kind, nonce = record(RECORD)
         self.assertEqual(PRODUCTS[product], "BlueSolar Charger MPPT 75/15")
+        self.assertEqual(kind, "solarcharger")
         self.assertEqual(nonce, 0x0762)
         self.assertEqual(RECORD[7], KEY[0])
         self.assertEqual(parse_solar(decrypt(KEY, RECORD)), {
@@ -49,10 +52,48 @@ class TestRecords(unittest.TestCase):
         self.assertEqual(v["/History/Daily/0/Yield"], 0.5)  # 500 Wh
         self.assertIsNone(v["/Load/I"])
 
-    def test_not_solar(self):
-        self.assertIsNone(solar_record(RECORD[:8]))
-        self.assertIsNone(solar_record(bytes([0x10, 0, 0x42, 0xA0, 0x02]) + RECORD[5:]))
-        self.assertIsNone(solar_record(bytes([0x11]) + RECORD[1:]))
+    def test_not_read(self):
+        self.assertIsNone(record(RECORD[:8]))
+        self.assertIsNone(record(bytes([0x10, 0, 0x42, 0xA0, 0x03]) + RECORD[5:]))
+        self.assertIsNone(record(bytes([0x11]) + RECORD[1:]))
+
+    def test_summary(self):
+        self.assertEqual(summary("solarcharger", parse_solar(decrypt(KEY, RECORD))),
+                         "absorption, 13.88 V, 1.4 A, 19 W, 0.03 kWh today, error 0, load 0.0 A")
+        self.assertEqual(summary("battery", parse_battery(decrypt(BATTERY_KEY, BATTERY_RECORD))),
+                         "12.53 V, 0.000 A, 0.0 W, SOC 50.0 %, -50.0 Ah, time to go -, alarms none")
+
+
+class TestBattery(unittest.TestCase):
+    def test_end_to_end(self):
+        product, kind, _ = record(BATTERY_RECORD)
+        self.assertEqual((PRODUCTS[product], kind), ("SmartShunt 500A/50mV", "battery"))
+        self.assertEqual(BATTERY_RECORD[7], BATTERY_KEY[0])
+        v = parse_battery(decrypt(BATTERY_KEY, BATTERY_RECORD))
+        self.assertEqual(v, parse_battery(bytes.fromhex("ffffe50400000000030000f40140df03")))
+        self.assertEqual((v["/Dc/0/Voltage"], v["/Dc/0/Current"], v["/Dc/0/Power"]), (12.53, 0.0, 0.0))
+        self.assertEqual((v["/Soc"], v["/ConsumedAmphours"], v["/TimeToGo"]), (50.0, -50.0, None))
+        self.assertEqual((v["/Dc/1/Voltage"], v["/Dc/0/MidVoltage"], v["/Dc/0/Temperature"]), (None, None, None))
+        self.assertEqual({k: x for k, x in v.items() if k.startswith("/Alarms/") and x}, {})
+
+    def test_aux(self):
+        self.assertEqual(parse_battery(bytes.fromhex("ffffe6040000feff000000000080feac"))["/Dc/1/Voltage"], -0.02)
+        self.assertEqual(parse_battery(bytes.fromhex("ffffe6040000feff010000000080fe0c"))["/Dc/0/MidVoltage"],
+                         655.34)
+        self.assertEqual(parse_battery(bytes.fromhex("ffffe6040000ffff020000000080fede"))["/Dc/0/Temperature"],
+                         382.2)
+
+    def test_fields(self):
+        # time to go 90 min, 12.80 V, low SOC alarm, current -2.5 A, 12.3 Ah consumed, 85.5 % SOC
+        bits = 90 | 1280 << 16 | 4 << 32 | 0 << 48 | 3 << 64 | (-2500 & 0x3FFFFF) << 66 | 123 << 88 | 855 << 108
+        v = parse_battery(bits.to_bytes(15, "little"))
+        self.assertEqual((v["/TimeToGo"], v["/Dc/0/Voltage"], v["/Dc/0/Current"]), (5400, 12.8, -2.5))
+        self.assertEqual((v["/ConsumedAmphours"], v["/Soc"], v["/Dc/0/Power"]), (-12.3, 85.5, -32.0))
+        self.assertEqual((v["/Alarms/LowSoc"], v["/Alarms/LowVoltage"]), (2, 0))
+        none = parse_battery((0xFFFF | 0x7FFF << 16 | 3 << 64 | 0x1FFFFF << 66 | 0xFFFFF << 88
+                              | 0x3FF << 108).to_bytes(15, "little"))
+        self.assertEqual({k: x for k, x in none.items() if x}, {})
+        self.assertEqual(parse_battery(bytes(15))["/ConsumedAmphours"], 0.0)
 
 
 class TestReports(unittest.TestCase):
@@ -108,45 +149,47 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(conf, {"devices": {}})
 
     def test_describe(self):
-        self.assertEqual(describe(RECORD), ("BlueSolar Charger MPPT 75/15", True, 0xAD))
+        self.assertEqual(describe(RECORD), ("BlueSolar Charger MPPT 75/15", "solarcharger", 0xAD))
         self.assertEqual(describe(bytes([0x10, 0, 0x89, 0xA3, 0x02, 0, 0, 0x11])),
-                         ("product 0xA389", False, 0x11))
+                         ("SmartShunt 500A/50mV", "battery", 0x11))
+        self.assertEqual(describe(bytes([0x10, 0, 0x34, 0x12, 0x03, 0, 0, 0x11])),
+                         ("product 0x1234", None, 0x11))
         self.assertIsNone(describe(bytes([0x02, 0xE1, 0xFD, 0x42, 0, 0, 0, 0])))
 
 
 class TestYield(unittest.TestCase):
     def test_total(self):
         y = Yield({})
-        y.update(record(today=0.5), "2026-06-01", 0)
+        y.update(values(today=0.5), "2026-06-01", 0)
         self.assertEqual(y.total, 0.0)
-        y.update(record(today=0.75), "2026-06-01", 2)
+        y.update(values(today=0.75), "2026-06-01", 2)
         self.assertEqual(y.total, 0.25)
-        self.assertTrue(y.update(record(today=0.05), "2026-06-02", 4))
+        self.assertTrue(y.update(values(today=0.05), "2026-06-02", 4))
         self.assertEqual(y.total, 0.3)
         self.assertEqual([d["Yield"] for d in y.days], [0.05, 0.75])
 
     def test_midnight(self):
         y = Yield({})
-        y.update(record(today=0.4), "2026-06-01", 0)
+        y.update(values(today=0.4), "2026-06-01", 0)
         # The charger keeps the yield of the day until the sun comes up.
-        self.assertFalse(y.update(record(today=0.4), "2026-06-02", 2))
+        self.assertFalse(y.update(values(today=0.4), "2026-06-02", 2))
         # A day without yield ends at midnight.
         y = Yield({})
-        y.update(record(today=0.0), "2026-06-01", 0)
-        self.assertFalse(y.update(record(today=0.0), "2026-06-01", 2))
-        self.assertTrue(y.update(record(today=0.0), "2026-06-02", 4))
-        self.assertFalse(y.update(record(today=0.0), "2026-06-02", 6))
+        y.update(values(today=0.0), "2026-06-01", 0)
+        self.assertFalse(y.update(values(today=0.0), "2026-06-01", 2))
+        self.assertTrue(y.update(values(today=0.0), "2026-06-02", 4))
+        self.assertFalse(y.update(values(today=0.0), "2026-06-02", 6))
         self.assertEqual(len(y.days), 2)
 
     def test_day_stats(self):
         y = Yield({})
         # The time from one record to the next counts for the state of the first record.
-        y.update(record(state=3, voltage=12.8, current=2.0, power=30), "d", 0)
-        y.update(record(state=3, voltage=13.2, current=4.5, power=60, error=17), "d", 30)
-        y.update(record(state=4, voltage=14.4, current=1.0, power=None), "d", 60)
-        y.update(record(state=5, voltage=13.5, current=None, power=5, error=17), "d", 90)
-        y.update(record(state=5, voltage=13.5), "d", 120)
-        y.update(record(state=5, voltage=13.5, error=2), "d", 600)  # a gap: not counted
+        y.update(values(state=3, voltage=12.8, current=2.0, power=30), "d", 0)
+        y.update(values(state=3, voltage=13.2, current=4.5, power=60, error=17), "d", 30)
+        y.update(values(state=4, voltage=14.4, current=1.0, power=None), "d", 60)
+        y.update(values(state=5, voltage=13.5, current=None, power=5, error=17), "d", 90)
+        y.update(values(state=5, voltage=13.5), "d", 120)
+        y.update(values(state=5, voltage=13.5, error=2), "d", 600)  # a gap: not counted
         d = y.days[0]
         self.assertEqual((d["MinBatteryVoltage"], d["MaxBatteryVoltage"]), (12.8, 14.4))
         self.assertEqual((d["MaxBatteryCurrent"], d["MaxPower"]), (4.5, 60))
@@ -156,14 +199,14 @@ class TestYield(unittest.TestCase):
     def test_days_kept(self):
         y = Yield({})
         for i in range(40):
-            y.update(record(today=0.5), "d%d" % i, 4 * i)
-            y.update(record(today=0.1), "d%d" % i, 4 * i + 2)
+            y.update(values(today=0.5), "d%d" % i, 4 * i)
+            y.update(values(today=0.1), "d%d" % i, 4 * i + 2)
         self.assertEqual(len(y.days), DAYS)
 
     def test_paths(self):
         y = Yield({})
-        y.update(record(today=0.2, voltage=12.0, error=3), "d", 0)
-        y.update(record(today=0.1, voltage=14.0), "e", 2)
+        y.update(values(today=0.2, voltage=12.0, error=3), "d", 0)
+        y.update(values(today=0.1, voltage=14.0), "e", 2)
         p = y.paths()
         self.assertEqual(p["/History/Daily/0/Yield"], 0.1)
         self.assertEqual(p["/History/Daily/1/Yield"], 0.2)
@@ -181,14 +224,14 @@ class TestYield(unittest.TestCase):
 
     def test_state(self):
         y = Yield({})
-        y.update(record(today=0.2), "d", 0)
-        y.update(record(today=0.3), "d", 2)
+        y.update(values(today=0.2), "d", 0)
+        y.update(values(today=0.3), "d", 2)
         z = Yield(y.state())
-        z.update(record(today=0.4), "d", 100)
+        z.update(values(today=0.4), "d", 100)
         self.assertEqual(z.total, 0.2)
         self.assertEqual(Yield({"total": 1.5, "today": 0.4}).days[0]["Yield"], 0.0)
         # A state without a date does not start a new day.
-        self.assertFalse(Yield({"total": 0.0, "today": 0.0}).update(record(today=0.0), "d", 0))
+        self.assertFalse(Yield({"total": 0.0, "today": 0.0}).update(values(today=0.0), "d", 0))
 
 
 if __name__ == "__main__":

@@ -18,10 +18,10 @@ them when the GX device gets a new Venus OS. CI (`.github/workflows/test.yml`) r
 ## Layout
 
 - `victron_ble.py`: pure code with no D-Bus: HCI advertising reports, Instant Readout decryption,
-  the solar charger record, the product table, config helpers, and the total yield and daily
-  history (`Yield`). All tests are for this file.
-- `dbus_ble_solarcharger.py`: the service (raw HCI socket, BlueZ fallback scan, D-Bus service per
-  charger, `state.json`) and the CLI (`scan`, `list`, `add`, `remove`). Without arguments it runs
+  the solar charger and battery monitor records, the product table, config helpers, and the total
+  yield and daily history of a solar charger (`Yield`). All tests are for this file.
+- `dbus_ble_solarcharger.py`: the service (raw HCI socket, BlueZ fallback scan, a D-Bus service per
+  device, `state.json`) and the CLI (`scan`, `list`, `watch`, `add`, `remove`). Without arguments it runs
   the service.
 - `service/run`, `service/log/run`: daemontools scripts. `/service/dbus-ble-solarcharger` links to
   `service/`.
@@ -48,7 +48,11 @@ The owner gives the address of the test GX device (a Raspberry Pi with Venus OS)
 - Deploy: `scp victron_ble.py dbus_ble_solarcharger.py root@<gx>:/data/dbus-ble-solarcharger/`,
   then `svc -t /service/dbus-ble-solarcharger`.
 - Logs: `tail -n 20 /var/log/dbus-ble-solarcharger/current | tai64nlocal`.
-- Values: `dbus -y com.victronenergy.solarcharger.ble_<address> / GetValue`, or `./dbus_ble_solarcharger.py list`.
+- Values: `dbus -y com.victronenergy.solarcharger.ble_<address> / GetValue` (or `battery.ble_...`),
+  or `./dbus_ble_solarcharger.py list`.
+- A device that is also on VE.Direct: check it with `watch`, not by adding it. Published twice, it
+  counts PV power twice, and a second battery service can take over as the battery monitor.
+  `watch` reads the key from stdin when there is no terminal: `printf '%s\n' <key> | ssh ...`.
 - Scan traffic: `btmon -T > /tmp/btmon.txt & ...; kill %1`. A `LE Set Scan Enable` that fails with
   `Command Disallowed` every 10 s is dbus-ble-sensors; that is normal. There is no `timeout`
   command: use `cmd & P=$!; sleep N; kill $P`.
