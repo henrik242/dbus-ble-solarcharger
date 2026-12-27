@@ -1,42 +1,42 @@
 # dbus-ble-solarcharger
 
-Shows Victron solar chargers (SmartSolar, or BlueSolar with a VE.Direct Smart dongle) on a Venus OS
-GX device without a VE.Direct cable. It reads the encrypted Bluetooth Instant Readout data that the
-chargers send, and publishes each charger as a solar charger on D-Bus. It then shows in the device list, in the system overview and on VRM.
+Shows Victron solar chargers on a Venus OS GX device over Bluetooth, without a VE.Direct cable. The
+service reads the encrypted Instant Readout data that the chargers broadcast, and publishes each
+charger on D-Bus as a solar charger. The charger then shows in the device list, in the overview and
+on VRM, as if it had a cable.
 
-Venus OS reads Instant Readout for only a few Victron products (Lynx Smart BMS, SolarSense), not
-solar chargers. That is why this service exists.
+Venus OS reads Instant Readout from some Victron products (Lynx Smart BMS, SolarSense), but not from
+solar chargers.
 
-## Limits
+## Features
 
-- Read-only. DVCC and Shared Voltage Sense cannot control a charger connected this way.
-- Values: charge state, error, battery voltage and current, PV power, yield today and load current.
-  No PV voltage.
-- The total yield (`/Yield/User`, which VRM uses for solar energy) and 31 days of history (yield,
-  max power, battery voltage and current, time in bulk, absorption and float, errors) are counted
-  by this service from the records. They start when the service starts, and data from times when
-  the service does not run is lost. They are kept in `state.json`.
-- A day starts when the yield today of the charger drops. A day without yield ends at midnight.
-- The charger sends about one record every 2 seconds. After 60 seconds without data the charger
-  shows as disconnected.
-- The service reads the Bluetooth scan that dbus-ble-sensors runs, and does not scan itself. A second
-  scan halves the data that dbus-ble-sensors gets from other Bluetooth sensors. If there is no data
-  for 30 seconds, the service scans for 5 minutes and then looks again.
-- The settings are in `/Settings/Devices/victron_<address>`, where Venus OS keeps them for other
-  Victron Bluetooth devices. If Venus OS publishes a charger itself, this service stops publishing it.
+- Charge state, error, battery voltage and current, PV power, yield today and load current
+- Total yield, so VRM counts the solar energy
+- 31 days of history in the GUI: yield, max power, battery voltage and current, time in bulk,
+  absorption and float, and errors
+- Device instance and custom name in the Venus OS settings, as for other devices
+- Commands to find chargers nearby and add them, with a check of the key
+- Works alongside Bluetooth sensors: it uses the scan that Venus OS already runs
+- SmartSolar chargers, and BlueSolar chargers with a VE.Direct Smart dongle. More than one charger
+  can be added.
+
+## Tested with
+
+- SmartSolar MPPT 100/15 on a Raspberry Pi with Venus OS v3.87
 
 ## Install
 
 1. In VictronConnect, open the charger, then Settings > ⋮ > Product info. Enable Instant readout via
-   Bluetooth, and show the encryption data. Note the key.
+   Bluetooth, and show the encryption data. Keep the key at hand.
 2. Copy this folder to `/data/dbus-ble-solarcharger` on the GX device.
-3. Start the service, and start it at boot from `/data/rc.local`:
+3. Start the service:
 
    ```
    ln -sfn /data/dbus-ble-solarcharger/service /service/dbus-ble-solarcharger
    ```
 
-4. Find the charger, and add it with its key:
+   `/service` is cleared at each boot, so put the same line in `/data/rc.local`.
+4. Find the charger, and add it:
 
    ```
    cd /data/dbus-ble-solarcharger
@@ -45,22 +45,45 @@ solar chargers. That is why this service exists.
    ```
 
    `add` asks for the key, checks it against a broadcast from the charger, and restarts the service.
-   A charger that is connected with VE.Direct shows in the scan too: do not add it.
 
-Logs are in `/var/log/dbus-ble-solarcharger/current`.
+A charger that has a VE.Direct cable to the GX also shows in the scan. Do not add it, or it shows
+twice.
+
+To update, copy the new files over the old ones and restart the service with
+`svc -t /service/dbus-ble-solarcharger`. The logs are in `/var/log/dbus-ble-solarcharger/current`.
 
 ## Commands
 
-- `scan [--seconds N]`: shows the Victron devices that the GX hears, with signal strength, product
-  and status (can be added, configured, wrong key, Instant Readout off).
-- `list`: shows the configured chargers with their live values.
-- `add <address> [key]`: adds a charger, or gives it a new key. Without the key on the command line,
-  it is asked for and does not go into the shell history.
-- `remove <address> [--purge]`: removes a charger. Its device instance, name and history are kept
-  for when it is added again, unless `--purge` is given.
+| Command | What it does |
+| --- | --- |
+| `scan [--seconds N]` | Shows the Victron devices that the GX hears: signal, product, and if they can be added, are configured, have a wrong key or have Instant Readout off. |
+| `list` | Shows the configured chargers and their live values. |
+| `add <address> [key]` | Adds a charger, or gives it a new key. Without a key on the command line, it asks for it, so the key does not go into the shell history. |
+| `remove <address> [--purge]` | Removes a charger. Its device instance, name and history are kept for when it is added again. `--purge` deletes them. |
 
 The chargers and keys are in `config.json`, which only root can read. You can also edit it by hand
-(see `config.example.json`) and restart the service with `svc -t /service/dbus-ble-solarcharger`.
+(see `config.example.json`) and restart the service.
+
+## Limits
+
+- Read-only. DVCC and Shared Voltage Sense cannot control a charger that is connected this way.
+- No PV voltage: the broadcast does not have it.
+- The total yield and the history start at zero, and are counted by this service. Data from times
+  when the service does not run is lost.
+- After 60 seconds without data the charger shows as disconnected. A charger sends about one record
+  every 2 seconds.
+
+## How it works
+
+- The service opens a raw Bluetooth socket that only receives, and reads the scan of
+  dbus-ble-sensors. A second scan would halve the data that dbus-ble-sensors gets from other
+  sensors. If nothing is received for 30 seconds, the service scans by itself for 5 minutes and then
+  looks again.
+- A day starts when the yield today of the charger drops. A day without yield ends at midnight. The
+  total and the history are kept in `state.json`.
+- The settings are in `/Settings/Devices/victron_<address>`, where Venus OS keeps them for its own
+  Victron Bluetooth devices. If Venus OS starts to publish a charger itself, this service stops
+  publishing it.
 
 ## Tests
 
@@ -72,8 +95,13 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests
 ```
 
-The test records come from [keshavdv/victron-ble](https://github.com/keshavdv/victron-ble), as does
-the product table.
+The test records and the product table come from
+[keshavdv/victron-ble](https://github.com/keshavdv/victron-ble).
+
+## Privacy
+
+The service does not use the network. The keys stay in `config.json` on the GX device, which only
+root can read. They are not put on D-Bus or MQTT.
 
 ## License
 
