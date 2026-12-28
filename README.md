@@ -88,7 +88,8 @@ The devices and keys are in `config.json`, which only root can read. You can als
   dbus-ble-sensors. A second scan would halve the data that dbus-ble-sensors gets from other
   sensors. If nothing is received for 30 seconds, the service scans by itself for 5 minutes and then
   looks again.
-- A day starts when the yield today of the charger drops. A day without yield ends at midnight. The
+- The charger starts a new day some hours after dark, and its yield today then drops. That starts a
+  new day here too. A day without yield does not drop, so it ends 24 hours after it started. The
   total and the history are kept in `state.json`.
 - The settings are in `/Settings/Devices/victron_<address>`, where Venus OS keeps them for its own
   Victron Bluetooth devices. If Venus OS starts to publish a device itself, this service stops

@@ -24,6 +24,9 @@ ERRORS = 4
 STATE_TIMES = {3: "TimeInBulk", 4: "TimeInAbsorption", 5: "TimeInFloat"}
 # A longer gap between two records is not counted as time in a state.
 MAX_GAP_S = 30
+# The length of a day without yield. The charger starts a new day each night, but when it had no
+# yield, its yield today does not drop, so the new day is not seen.
+DAY_S = 24 * 3600
 
 # Solar chargers and battery monitors from keshavdv/victron-ble (The Unlicense). The names are those
 # Venus OS uses.
@@ -373,38 +376,40 @@ def _min(a, b):
 class Yield:
     """The total yield and 31 days of history, counted from the records of one charger.
 
-    The charger starts a new day when its yield today drops. A day without yield does not drop,
-    so a day that still has no yield also ends at local midnight.
+    The charger starts a new day some hours after dark, and its yield today then drops. A day
+    without yield does not drop, so such a day ends DAY_S after it started.
     """
 
     def __init__(self, state):
         self.total = state.get("total", 0.0)
         self.last_today = state.get("today")
-        self.date = state.get("date")
+        self.started = state.get("started")
         self.days = state.get("days") or [new_day()]
         self.last_t = None
         self.last_state = None
 
     def state(self):
-        return {"total": self.total, "today": self.last_today, "date": self.date, "days": self.days}
+        return {"total": self.total, "today": self.last_today, "started": self.started, "days": self.days}
 
-    def update(self, values, date, t):
-        """Adds one record. date is the local date, t a monotonic time in seconds.
+    def update(self, values, t, wall):
+        """Adds one record. t is a monotonic time and wall the Unix time, in seconds.
 
         Returns True when a new day started.
         """
         today = values["/History/Daily/0/Yield"]
         if today is None:
             return False
+        if self.started is None:
+            self.started = wall
         rolled = False
         if self.last_today is not None:
             if today < self.last_today:
                 rolled = True
-            elif today == 0 and self.last_today == 0 and self.date not in (None, date):
+            elif today == 0 and self.last_today == 0 and wall - self.started >= DAY_S:
                 rolled = True
             self.total = round(self.total + (today if rolled else today - self.last_today), 2)
-        if rolled or self.date is None:
-            self.date = date
+        if rolled:
+            self.started = wall
         if rolled:
             self.days = [new_day()] + self.days[:DAYS - 1]
         self.last_today = today

@@ -33,7 +33,7 @@ from victron_ble import (BATTERY_ALARMS, EVT_LE_META, HCI_EVENT_PKT, PRODUCTS, Y
                          adv_reports, config_add, config_remove, decrypt, describe, normalize_address,
                          parse_key, parse_record, record, summary, victron_data)
 
-VERSION = "1.5"
+VERSION = "1.6"
 STALE_S = 60
 # A BlueZ discovery scan halves the reports that dbus-ble-sensors gets, so scan only when no one does.
 QUIET_S = 30
@@ -147,8 +147,12 @@ class Device:
         self.last_seen = time.monotonic()
         rolled = False
         if rec[1] == "solarcharger":
-            rolled = self.yields.update(values, time.strftime("%Y-%m-%d"), self.last_seen)
+            rolled = self.yields.update(values, self.last_seen, time.time())
             self.dirty = True
+            if rolled:
+                d = self.yields.days[1]
+                logging.info("%s: new day; the last day had %.2f kWh, max %s W", self.address, d["Yield"],
+                             d["MaxPower"])
         if self.service is None:
             self.register(rec[0], rec[1])
             rolled = True

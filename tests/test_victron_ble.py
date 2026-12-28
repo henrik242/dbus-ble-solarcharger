@@ -160,36 +160,53 @@ class TestConfig(unittest.TestCase):
 class TestYield(unittest.TestCase):
     def test_total(self):
         y = Yield({})
-        y.update(values(today=0.5), "2026-06-01", 0)
+        y.update(values(today=0.5), 0, 0)
         self.assertEqual(y.total, 0.0)
-        y.update(values(today=0.75), "2026-06-01", 2)
+        y.update(values(today=0.75), 2, 2)
         self.assertEqual(y.total, 0.25)
-        self.assertTrue(y.update(values(today=0.05), "2026-06-02", 4))
+        self.assertTrue(y.update(values(today=0.05), 4, 4))
         self.assertEqual(y.total, 0.3)
         self.assertEqual([d["Yield"] for d in y.days], [0.05, 0.75])
 
-    def test_midnight(self):
+    def test_no_yield(self):
+        h = 3600
         y = Yield({})
-        y.update(values(today=0.4), "2026-06-01", 0)
-        # The charger keeps the yield of the day until the sun comes up.
-        self.assertFalse(y.update(values(today=0.4), "2026-06-02", 2))
-        # A day without yield ends at midnight.
+        y.update(values(today=0.4), 0, 0)
+        # The charger keeps the yield of the day until its new day starts.
+        self.assertFalse(y.update(values(today=0.4), 2, 30 * h))
+        # A day without yield ends 24 h after it started.
         y = Yield({})
-        y.update(values(today=0.0), "2026-06-01", 0)
-        self.assertFalse(y.update(values(today=0.0), "2026-06-01", 2))
-        self.assertTrue(y.update(values(today=0.0), "2026-06-02", 4))
-        self.assertFalse(y.update(values(today=0.0), "2026-06-02", 6))
+        y.update(values(today=0.0), 0, 0)
+        self.assertFalse(y.update(values(today=0.0), 2, 23 * h))
+        self.assertTrue(y.update(values(today=0.0), 4, 24 * h))
+        self.assertFalse(y.update(values(today=0.0), 6, 30 * h))
         self.assertEqual(len(y.days), 2)
+
+    def test_evening_reset(self):
+        # As on 27 December: the charger starts a new day in the evening. That day goes on through
+        # midnight and the next morning.
+        h = 3600
+        y = Yield({})
+        y.update(values(today=0.0), 0, 8 * h)
+        y.update(values(today=0.01), 2, 13 * h)
+        self.assertTrue(y.update(values(today=0.0), 4, 20 * h))
+        for t in (24 * h + 60, 30 * h, 34 * h, 43 * h):
+            self.assertFalse(y.update(values(today=0.0), t, t))
+        self.assertEqual([d["Yield"] for d in y.days], [0.0, 0.01])
+        # With no yield on that day, the next day starts 24 h after the reset.
+        self.assertTrue(y.update(values(today=0.0), 44 * h, 44 * h))
+        self.assertEqual(len(y.days), 3)
+        self.assertEqual(Yield(y.state()).started, 44 * h)
 
     def test_day_stats(self):
         y = Yield({})
         # The time from one record to the next counts for the state of the first record.
-        y.update(values(state=3, voltage=12.8, current=2.0, power=30), "d", 0)
-        y.update(values(state=3, voltage=13.2, current=4.5, power=60, error=17), "d", 30)
-        y.update(values(state=4, voltage=14.4, current=1.0, power=None), "d", 60)
-        y.update(values(state=5, voltage=13.5, current=None, power=5, error=17), "d", 90)
-        y.update(values(state=5, voltage=13.5), "d", 120)
-        y.update(values(state=5, voltage=13.5, error=2), "d", 600)  # a gap: not counted
+        y.update(values(state=3, voltage=12.8, current=2.0, power=30), 0, 0)
+        y.update(values(state=3, voltage=13.2, current=4.5, power=60, error=17), 30, 30)
+        y.update(values(state=4, voltage=14.4, current=1.0, power=None), 60, 60)
+        y.update(values(state=5, voltage=13.5, current=None, power=5, error=17), 90, 90)
+        y.update(values(state=5, voltage=13.5), 120, 120)
+        y.update(values(state=5, voltage=13.5, error=2), 600, 600)  # a gap: not counted
         d = y.days[0]
         self.assertEqual((d["MinBatteryVoltage"], d["MaxBatteryVoltage"]), (12.8, 14.4))
         self.assertEqual((d["MaxBatteryCurrent"], d["MaxPower"]), (4.5, 60))
@@ -199,14 +216,14 @@ class TestYield(unittest.TestCase):
     def test_days_kept(self):
         y = Yield({})
         for i in range(40):
-            y.update(values(today=0.5), "d%d" % i, 4 * i)
-            y.update(values(today=0.1), "d%d" % i, 4 * i + 2)
+            y.update(values(today=0.5), 4 * i, 4 * i)
+            y.update(values(today=0.1), 4 * i + 2, 4 * i + 2)
         self.assertEqual(len(y.days), DAYS)
 
     def test_paths(self):
         y = Yield({})
-        y.update(values(today=0.2, voltage=12.0, error=3), "d", 0)
-        y.update(values(today=0.1, voltage=14.0), "e", 2)
+        y.update(values(today=0.2, voltage=12.0, error=3), 0, 0)
+        y.update(values(today=0.1, voltage=14.0), 2, 2)
         p = y.paths()
         self.assertEqual(p["/History/Daily/0/Yield"], 0.1)
         self.assertEqual(p["/History/Daily/1/Yield"], 0.2)
@@ -224,14 +241,14 @@ class TestYield(unittest.TestCase):
 
     def test_state(self):
         y = Yield({})
-        y.update(values(today=0.2), "d", 0)
-        y.update(values(today=0.3), "d", 2)
+        y.update(values(today=0.2), 0, 0)
+        y.update(values(today=0.3), 2, 2)
         z = Yield(y.state())
-        z.update(values(today=0.4), "d", 100)
+        z.update(values(today=0.4), 100, 100)
         self.assertEqual(z.total, 0.2)
         self.assertEqual(Yield({"total": 1.5, "today": 0.4}).days[0]["Yield"], 0.0)
         # A state without a date does not start a new day.
-        self.assertFalse(Yield({"total": 0.0, "today": 0.0}).update(values(today=0.0), "d", 0))
+        self.assertFalse(Yield({"total": 0.0, "today": 0.0}).update(values(today=0.0), 0, 0))
 
 
 if __name__ == "__main__":
